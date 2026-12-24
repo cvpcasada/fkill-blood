@@ -35,10 +35,11 @@ priv fn proc(pid: u32, ppid: u32, start: u64, name: str) -> procs.Proc {
     procs.Proc { pid, ppid, start, name: name.clone(), comm: name.clone() }
 }
 
+/// None is another's child, as Windows would end those together.
 priv fn table() -> Vec<procs.Proc> {
     [
-        proc(10, 1, 1, "zsh"), proc(20, 10, 5, "node"), proc(30, 20, 6, "Safari"), proc(40, 20, 7, "stubborn"),
-        proc(50, 1, 8, "root-owned"), proc(60, 1, 9, "daemon"), proc(70, 60, 3, "orphan"),
+        proc(10, 1, 1, "zsh"), proc(20, 1, 5, "node"), proc(30, 1, 6, "Safari"), proc(40, 1, 7, "stubborn"),
+        proc(50, 1, 8, "root-owned"), proc(60, 1, 9, "daemon"), proc(70, 1, 3, "orphan"),
     ]
 }
 
@@ -101,19 +102,22 @@ test "--force-after-timeout waits the whole time, then forces only what is left"
 
 test "a reused PID is not the process that was asked to exit" {
     provide { FakeProcesses } {
-        assert proc(20, 10, 5, "node").is_alive()
-        assert !proc(20, 10, 4, "node").is_alive()
+        assert proc(20, 1, 5, "node").is_alive()
+        assert !proc(20, 1, 4, "node").is_alive()
     }
 }
 
 test "a process tree leaves out children older than their parent and survives a PID cycle" {
-    assert [p.pid for p in descendants(table(), proc(10, 1, 1, "zsh"))] == [20, 30, 40]
-    assert descendants(table(), proc(60, 1, 9, "daemon")).is_empty()
+    let zsh = proc(10, 1, 1, "zsh")
+    let daemon = proc(60, 1, 9, "daemon")
+    let family = [zsh.clone(), proc(20, 10, 5, "node"), proc(30, 20, 6, "Safari"), proc(40, 20, 7, "stubborn"), daemon.clone(), proc(70, 60, 3, "orphan")]
+    assert [p.pid for p in descendants(family, zsh)] == [20, 30, 40]
+    assert descendants(family, daemon).is_empty()
     let cycle = [proc(1, 2, 0, "a"), proc(2, 1, 0, "b")]
     assert [p.pid for p in descendants(cycle, cycle[0])] == [2]
     assert ancestors(cycle, 1) == [1, 2]
     provide { FakeProcesses } {
-        kill_one(proc(10, 1, 1, "zsh"), table(), .Force, true)?
+        kill_one(zsh, family, .Force, true)?
         assert alive()? == [50, 60, 70]
     }
 }
@@ -175,14 +179,14 @@ test "the picker filters, scrolls, and hands back the highlighted process" {
 
 test "a picked process is only forced after a yes, and never once its PID was reused" {
     provide { FakeProcesses, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        assert kill_picked(proc(20, 10, 5, "node"))? == 0
+        assert kill_picked(proc(20, 1, 5, "node"))? == 0
         assert std.sys.Clock.now() < 1_000_000_000
         std.sys.Stdio.Capture.feed_text("n\n")
-        assert kill_picked(proc(40, 20, 7, "stubborn"))? == 1 && alive()?.contains(40)
+        assert kill_picked(proc(40, 1, 7, "stubborn"))? == 1 && alive()?.contains(40)
         assert std.sys.Clock.now() >= 3_000_000_000
         std.sys.Stdio.Capture.feed_text("y\n")
-        assert kill_picked(proc(40, 20, 7, "stubborn"))? == 0 && !alive()?.contains(40)
+        assert kill_picked(proc(40, 1, 7, "stubborn"))? == 0 && !alive()?.contains(40)
         assert kill_picked(proc(50, 1, 8, "root-owned"))? == 1
-        assert kill_picked(proc(30, 20, 1, "Safari"))? == 0 && alive()?.contains(30)
+        assert kill_picked(proc(30, 1, 1, "Safari"))? == 0 && alive()?.contains(30)
     }
 }
