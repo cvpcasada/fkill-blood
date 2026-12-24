@@ -70,9 +70,11 @@ jobs:
           path: ${{ env.BINARY }}
           if-no-files-found: error
 
-  # A `v*` tag publishes. It needs an NPM_TOKEN secret that can publish to the @cyca scope.
+  # A `v*` tag publishes. There is no token: npm trusts this repository and this file's name
+  # (`npm trust github`), and `id-token` lets the job prove it is running here.
   package:
     needs: build
+    permissions: {contents: read, id-token: write}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -89,4 +91,3 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$(node -p 'require("./npm/fkill/package.json").version')"
           # The main package goes last, once everything it depends on exists.
           for dir in dist/npm/fkill-blood-*/ dist/npm/fkill-blood/; do npm publish "./$dir" --access public; done
-        env: {NODE_AUTH_TOKEN: '${{ secrets.NPM_TOKEN }}'}
