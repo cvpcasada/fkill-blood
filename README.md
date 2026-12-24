@@ -51,6 +51,16 @@ FKILL=./fkill node --test --test-timeout=20000 test/smoke.test.mjs   # against r
 - `src/kill.blood` decides what an input names and how it is ended, `src/search.blood` ranks the list, and `src/prompt.blood` draws it.
 - `npm/pack.mjs` wraps the binaries in one npm package for each platform. `@cyca/fkill-blood` installs the right one and runs it.
 
-To release, set the version in `package.blood`, `src/main.blood` and `npm/fkill/package.json`, then push a `v<version>` tag. CI builds and tests every platform before it publishes, which needs an `NPM_TOKEN` secret.
+To release, set the version in `package.blood`, `src/main.blood` and `npm/fkill/package.json`, then push a `v<version>` tag. CI builds and tests every platform before it publishes. For anything else, start CI by hand with `gh workflow run ci.yml --ref <branch>`.
+
+CI has no npm token. Instead, each package on npm trusts this repository's `ci.yml`. An npm owner sets that up once, less than 2 days before a release, because npm drops a trust that hasn't published by then. A new platform package has to be published by hand first.
+
+```sh
+npm login
+for p in "" -darwin-arm64 -linux-arm64 -linux-x64 -win32-x64; do
+  npm trust github "@cyca/fkill-blood$p" --repo cvpcasada/fkill-blood --file ci.yml --allow-publish --yes
+  sleep 2
+done
+```
 
 MIT
