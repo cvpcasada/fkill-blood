@@ -153,30 +153,41 @@ test "percentages drop a zero decimal" {
     assert percent(35) == "3.5%" && percent(30) == "3%" && percent(1001) == "100.1%" && percent(4) == "0.4%"
 }
 
-priv fn press(mut s: Picker, code: u32) -> tui.Action {
+priv fn press(mut s: Picker, code: u32) -> bool {
     on_event(mut s, terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"")
+}
+
+/// One line of what the list draws, without trailing spaces.
+priv fn line(g: terminal.Grid, y: u64) -> str {
+    let out: str = ""
+    for x in 0..g.cols { if terminal.cell_width(g, x, y) != 0 { out.push(terminal.cell_text(g, x, y)) } }
+    out.trim_end().clone()
 }
 
 test "the picker filters, scrolls, and hands back the highlighted process" {
     let rows = [row(i.to_u32(), "proc$i", if i == 7 { 500 } else { 0 }) for i in 1..=30]
     rows.push(row(99, "evil\u{1b}[31m", 400))
     let s = Picker.new(rows, .Ignore, false)
-    let app = tui.TestApp.new<()>(40, 6)
-    app.draw { mut v => draw(mut s, mut v) }
-    assert app.row(1).starts_with("❯ proc7 7") && app.row(1).ends_with(":7 🚦50%")
-    assert app.row(2).starts_with("  evil 99")
+    let g = terminal.new_grid(40, 6)
+    draw(mut s, mut g)
+    assert line(g, 1).starts_with("❯ proc7 7") && line(g, 1).ends_with(":7 🚦50%")
+    assert line(g, 2).starts_with("  evil 99")
     for _ in 0..5 { press(mut s, terminal.KEY_DOWN) }
-    app.draw { mut v => draw(mut s, mut v) }
+    draw(mut s, mut g)
     // Four fit, so the sixth is on the last of those lines.
-    assert app.row(4).starts_with("❯ ")
+    assert line(g, 4).starts_with("❯ ")
     for c in "pro3".chars() { press(mut s, c) }
-    app.draw { mut v => draw(mut s, mut v) }
-    assert app.row(0) == "? Running processes: pro3" && app.row(1).starts_with("❯ proc3 3")
-    assert press(mut s, terminal.KEY_ENTER) is .Quit
+    draw(mut s, mut g)
+    assert line(g, 0) == "? Running processes: pro3" && line(g, 1).starts_with("❯ proc3 3")
+    assert press(mut s, terminal.KEY_ENTER)
     assert s.chosen is .Some(p) && p.pid == 3
     let _ = on_event(mut s, terminal.Event.Paste { span: std.bytes.Span { off: 1, len: 2 } }, b"xzz!")
-    assert s.hits.is_empty() && press(mut s, terminal.KEY_ENTER) is .None
-    assert press(mut s, terminal.KEY_ESCAPE) is .Quit
+    assert s.hits.is_empty() && !press(mut s, terminal.KEY_ENTER)
+    assert press(mut s, terminal.KEY_ESCAPE)
+    // Too long for the line, so its end shows.
+    for c in "0123456789abcdefghijklmnop".chars() { press(mut s, c) }
+    draw(mut s, mut g)
+    assert line(g, 0).starts_with("? Running processes: ") && line(g, 0).ends_with("mnop") && g.cursor_col == 39
 }
 
 test "a picked process is only forced after a yes, and never once its PID was reused" {

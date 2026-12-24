@@ -37,55 +37,64 @@ priv fn Picker.move_by(mut s: Picker, step: i64) {
     s.top = std.num.clamp(s.top, std.u64.saturating_sub(s.cursor + 1, s.page), s.cursor)
 }
 
-/// Handles a key or a paste. `bytes` is the input that a paste points into.
-pub fn on_event(mut s: Picker, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+/// Handles a key or a paste, and answers whether the list is done. `bytes` is the input that a paste
+/// points into.
+pub fn on_event(mut s: Picker, ev: terminal.Event, bytes: [u8]) -> bool {
     match ev {
         .Paste { span } => {
             if s.input.paste(std.text.from_utf8_lossy(bytes[span.off..span.off + span.len])) { s.refresh() }
-            .Redraw
         },
         .Key { code, mods, kind, .. } => {
-            if kind == terminal.KEY_RELEASE { return .None }
-            if code == terminal.KEY_ESCAPE { return .Quit }
+            if kind == terminal.KEY_RELEASE { return false }
+            if code == terminal.KEY_ESCAPE || mods & terminal.MOD_CTRL != 0 && code == 'c' { return true }
             if code == terminal.KEY_ENTER {
-                if s.hits.is_empty() { return .None }
+                if s.hits.is_empty() { return false }
                 s.chosen = .Some(s.rows[s.hits[s.cursor]].proc.clone())
-                return .Quit
+                return true
             }
             if code == terminal.KEY_UP { s.move_by(-1) }
             else if code == terminal.KEY_DOWN { s.move_by(1) }
             else if code == terminal.KEY_PAGE_UP { s.move_by(-s.page.to_i64()) }
             else if code == terminal.KEY_PAGE_DOWN { s.move_by(s.page.to_i64()) }
-            else {
-                // Left alone, Ctrl-C reaches `tui.run`, which quits.
-                if mods & terminal.MOD_CTRL != 0 && code == 'c' { return .None }
-                if s.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed { s.refresh() }
-            }
-            .Redraw
+            else if s.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed { s.refresh() }
         },
-        _ => .None,
+        _ => (),
     }
+    false
 }
 
-pub fn draw(mut s: Picker, mut v: tui.View<()>) {
-    s.page = std.num.max(std.u64.saturating_sub(v.rows.to_u64(), 2), 1)
+priv const DIM: terminal.Style = terminal.style_full(.Default, .Default, terminal.ATTR_DIM)
+
+/// Draws the whole list. `terminal.Screen` sends only what changed since the last frame.
+pub fn draw(mut s: Picker, mut g: terminal.Grid) {
+    s.page = std.num.max(std.u64.saturating_sub(g.rows, 2), 1)
     // The terminal may have shrunk.
     s.move_by(0)
-    v.col(tui.Box { width: .Fill }) { mut v =>
-        v.row(tui.Box { width: .Fill }) { mut v =>
-            v.text("? ", .{ foreground: tui.Color.ansi(2) })
-            v.text("Running processes: ", .{ bold: true })
-            tui.text_input(mut v, "search", mut s.input, "")
-        }
-        if s.hits.is_empty() { v.text("  No results found", .{ dim: true }) }
-        for i in s.top..std.num.min(s.top + s.page, s.hits.len()) { draw_row(s, i, mut v) }
-        v.text("  ↑↓ navigate • ⏎ kill • esc quit", .{ dim: true })
+    terminal.clear(mut g)
+    let label: str = "Running processes: "
+    let at: u64 = 2 + label.len()
+    // A search too long for the line slides left, under the label, to keep the caret in view.
+    let (caret, _) = s.input.cursor_coords()
+    let slid: u64 = std.u64.saturating_sub(at + caret + 1, g.cols)
+    let _ = terminal.put_str_signed(mut g, at.to_i64() - slid.to_i64(), 0, s.input.text(), terminal.default_style())
+    let _ = terminal.put_str(mut g, 0, 0, "? ", terminal.style_fg(terminal.ansi(terminal.ANSI_GREEN)))
+    let _ = terminal.put_str(mut g, 2, 0, label, terminal.style_full(.Default, .Default, terminal.ATTR_BOLD))
+    terminal.set_cursor(mut g, at + caret - slid, 0, true)
+    let y: u64 = 1
+    if s.hits.is_empty() {
+        let _ = terminal.put_str(mut g, 0, y, "  No results found", DIM)
+        y += 1
     }
+    for i in s.top..std.num.min(s.top + s.page, s.hits.len()) {
+        draw_row(s, i, mut g, y)
+        y += 1
+    }
+    let _ = terminal.put_str(mut g, 0, y, "  ↑↓ navigate • ⏎ kill • esc quit", DIM)
 }
 
 /// One line: the name (or with `--verbose` the command) and PID on the left, then on the right up
 /// to four ports and any CPU or memory use worth noticing.
-priv fn draw_row(s: Picker, i: u64, mut v: tui.View<()>) {
+priv fn draw_row(s: Picker, i: u64, mut g: terminal.Grid, y: u64) {
     let r = s.rows[s.hits[i]]
     let active: bool = i == s.cursor
     let (busy, large): (u64, u64) = if s.verbose { (0, 0) } else { (30, 10) }
@@ -96,17 +105,14 @@ priv fn draw_row(s: Picker, i: u64, mut v: tui.View<()>) {
     if r.cpu > busy { load.push(" 🚦${percent(r.cpu)}") }
     if r.memory > large { load.push(" 🐏${percent(r.memory)}") }
     let name: str = terminal.sanitize(if s.verbose && !r.command.is_empty() { r.command } else { r.proc.name })
-    let taken: u64 = 3 + pid.len() + ports.len() + ui.tokens.str_width_with(load, v.width_method)
-    let room: u64 = std.num.max(std.u64.saturating_sub(v.cols.to_u64(), taken), 1)
-    let ink: tui.Color = if active { tui.Color.ansi(6) } else { tui.Color.default() }
-    v.row(tui.Box { width: .Fill }) { mut v =>
-        v.text(if active { "❯ " } else { "  " }, .{ foreground: ink })
-        v.text(ui.tokens.fit_with(name, room, .Middle, v.width_method), .{ foreground: ink })
-        v.text(pid, .{ dim: true })
-        v.spacer(.Fill, .Hug)
-        v.text(ports, .{ dim: true })
-        v.text(load)
-    }
+    let right: u64 = ports.len() + ui.tokens.str_width_with(load, g.width_method)
+    let room: u64 = std.num.max(std.u64.saturating_sub(g.cols, 3 + pid.len() + right), 1)
+    let ink = terminal.style_fg(if active { terminal.ansi(terminal.ANSI_CYAN) } else { .Default })
+    let x = terminal.put_str(mut g, 0, y, if active { "❯ " } else { "  " }, ink)
+    x = terminal.put_str_fit(mut g, x, y, room, name, ink, .Middle)
+    x = terminal.put_str(mut g, x, y, pid, DIM)
+    x = terminal.put_str(mut g, std.num.max(x, std.u64.saturating_sub(g.cols, right)), y, ports, DIM)
+    let _ = terminal.put_str(mut g, x, y, load, terminal.default_style())
 }
 
 /// Every process the list may show.
@@ -139,25 +145,34 @@ pub fn gather(verbose: bool) -> Vec<Row> needs { procs.Processes } fails { std.s
 
 /// Shows the list and answers the process picked, if any. The list is wiped when it closes.
 pub fn pick(mut s: Picker) -> Option<procs.Proc>
-    needs { std.sys.Env, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError }
+    needs { std.sys.Env, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError }
 {
-    let config = tui.RunConfig { alt_screen: false, inline_rows: HEIGHT, probes: false }
-    let caps = terminal.caps_from_env()
-    // With more colors than this, `tui` paints its own background, which clashes with a light terminal.
-    if caps.color is .C256 | .Truecolor { caps.color = .C16 }
-    let rt = tui.Runtime.new<()>(80, HEIGHT, ui.tokens.Theme.Dark, caps, config)
-    let wake = terminal.WakeChannel.open()
-    defer terminal.WakeChannel.close(move wake)
-    // Nothing sends to it, but `tui.run` wants one.
-    let inbox = std.sync.Channel.new<()>(1)
-    defer std.sync.Channel.release(inbox)
-    let _ = tui.run(
-        mut rt, mut s, config, wake, inbox,
-        { mut s, mut v => draw(mut s, mut v) },
-        { _, move _msg => tui.Action.None },
-        { mut s, ev, bytes => on_event(mut s, ev, bytes) },
-    )
-    // `tui` leaves the cursor on the line below the list.
-    std.sys.Stdio.write_out("\u{1b}[${rt.rows}A\u{1b}[J")?
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false, probes: false, inline: HEIGHT })
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, std.num.min(HEIGHT, size.ws_row))
+    u.inline = HEIGHT
+    u.trows = size.ws_row
+    terminal.encoder_inline(mut u.enc)
+    let input: [u8; 4096] = [0; 4096]
+    let frame: u64 = 0
+    let done: bool = false
+    while !done {
+        draw(mut s, mut u.grid)
+        frame += 1
+        let changed = u.present(frame)
+        if !h.show(mut u, changed) { break }
+        let n = h.read(u.wait_deadline(0), mut input)
+        // The terminal is gone.
+        if n < 0 { break }
+        u.keys_from_host(h)
+        while !done {
+            let ev = u.read_event(input[0..n.to_u64()])
+            if ev is .None { break }
+            done = on_event(mut s, ev, u.rx.view_of())
+        }
+    }
+    let _ = terminal.Host.close(move h)
+    // That leaves the cursor on the line below the list.
+    std.sys.Stdio.write_out("\u{1b}[${u.rows}A\u{1b}[J")?
     s.chosen.clone()
 }
