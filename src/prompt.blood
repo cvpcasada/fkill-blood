@@ -142,7 +142,10 @@ pub fn pick(mut s: Picker) -> Option<procs.Proc>
     needs { std.sys.Env, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError }
 {
     let config = tui.RunConfig { alt_screen: false, inline_rows: HEIGHT, probes: false }
-    let rt = tui.Runtime.new<()>(80, HEIGHT, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    // With more colors than this, `tui` paints its own background, which clashes with a light terminal.
+    if caps.color is .C256 | .Truecolor { caps.color = .C16 }
+    let rt = tui.Runtime.new<()>(80, HEIGHT, ui.tokens.Theme.Dark, caps, config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     // Nothing sends to it, but `tui.run` wants one.
