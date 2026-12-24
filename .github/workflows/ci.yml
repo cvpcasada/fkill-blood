@@ -61,7 +61,9 @@ jobs:
       - run: blood test
       - run: |
           mkdir -p "dist/bin/${{ matrix.platform }}"
-          blood build fkill.main --release --opt s --lto full --target ${{ matrix.target }} -o "$BINARY"
+          # `blood build -h` doesn't list --strip-blame. It drops the source locations that crashes print,
+          # which with `--opt z` makes the binary a third smaller.
+          blood build fkill.main --release --opt z --lto full --strip-blame --target ${{ matrix.target }} -o "$BINARY"
       - run: node --test --test-timeout=20000 test/smoke.test.mjs
         env: {FKILL: '${{ env.BINARY }}'}
       - uses: actions/upload-artifact@v4
