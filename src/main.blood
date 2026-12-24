@@ -49,13 +49,14 @@ Supports fuzzy search in the interactive mode.
 The process name is case-insensitive by default.
 """
 
-/// Asks a yes or no question, yes by default. No answer at all means no.
+/// Asks a yes or no question. Only a typed yes is one: Windows ignores Esc here, so Enter may well
+/// come from someone backing out.
 priv fn confirm(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("? $question (Y/n) ")?
+    std.sys.Stdio.write_out("? $question (y/N) ")?
     let line = std.bytes.Bytes.new()
-    if std.sys.Stdio.read_in(mut line)? == 0 { return false }
+    let _ = std.sys.Stdio.read_in(mut line)?
     let answer: str = std.text.lower(std.text.from_utf8_lossy(line.view_of())).trim()
-    answer.is_empty() || answer == "y" || answer == "yes"
+    answer == "y" || answer == "yes"
 }
 
 priv fn is_interactive() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) }

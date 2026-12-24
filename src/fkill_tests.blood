@@ -83,10 +83,12 @@ test "force is suggested without a terminal, asked for with one, and needs a yes
         std.sys.Stdio.Capture.set_tty(true)
         // End of input is no answer, so nothing is killed.
         assert run(command(["daemon"]))?.0 == 1
-        std.sys.Stdio.Capture.feed_text("n\n")
-        assert run(command(["daemon"]))?.0 == 1
-        assert alive()?.contains(60)
-        std.sys.Stdio.Capture.feed_text("\n")
+        for answer in ["n\n", "\n", "\u{1b}\n"] {
+            std.sys.Stdio.Capture.feed_text(answer)
+            assert run(command(["daemon"]))?.0 == 1
+            assert alive()?.contains(60)
+        }
+        std.sys.Stdio.Capture.feed_text("Y\n")
         assert run(command(["daemon"]))?.0 == 0
         assert !alive()?.contains(60)
     }
