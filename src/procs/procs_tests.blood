@@ -1,0 +1,86 @@
+namespace fkill.procs
+
+test "names prefer the executable where the kernel cut or decorated it" {
+    assert display_name("Google Chrome He", "Google Chrome Helper") == "Google Chrome Helper"
+    assert display_name("node-MainThread", "node") == "node"
+    assert display_name("sleep", "busybox") == "sleep"
+    assert display_name("kworker/0:1", "") == "kworker/0:1"
+    assert basename("/usr/bin/node") == "node" && basename("node") == "node" && basename("/") == ""
+}
+
+test "a process can't forge its stat line through its name" (_seed: u64, mut random: std.Tape) {
+    let name = std.bytes.Bytes.new()
+    for _ in 0..random.pick(16) { name.push_byte(") R1(\nx".byte(random.pick(7))) }
+    let line = std.bytes.of_str("42 (${std.text.from_utf8_lossy(name.view_of())}) S 7 0 0 0 0 0 0 0 0 0 30 12 0 0 0 0 1 0 555 0 0\n")
+    let .Some(st) = parse_stat(line) else { assert false; return }
+    assert st.comm == std.text.from_utf8_lossy(name.view_of())
+    assert st.state == 'S' && st.ppid == 7 && st.cpu_ticks == 42 && st.start_ticks == 555
+}
+
+test "Linux reads processes, usage and memory from /proc" {
+    provide { std.sys.MemFs } {
+        for pid in ["self", "7", "8", "9"] { std.sys.Fs.make_dir_all("/proc/$pid")? }
+        std.sys.write_text("/proc/self/status", "Name:\tfkill\nUid:\t0\t501\t0\t0\n")?
+        std.sys.write_text("/proc/meminfo", "MemTotal:       2048 kB\n")?
+        std.sys.write_text("/proc/7/stat", "7 (my-long-process) S 1 0 0 0 0 0 0 0 0 0 3 2 0 0 0 0 1 0 99 0 0\n")?
+        std.sys.write_text("/proc/7/status", "Tgid:\t7\nUid:\t501\t501\t501\t501\nVmRSS:\t    64 kB\n")?
+        std.sys.write_text("/proc/7/cmdline", "/opt/my-long-process-name\0--flag\0")?
+        std.sys.write_text("/proc/8/stat", "8 (zombie) Z 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 99 0 0\n")?
+        std.sys.write_text("/proc/8/status", "Tgid:\t8\nUid:\t501\t501\t501\t501\n")?
+        std.sys.write_text("/proc/9/stat", "9 (sshd) S 7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 99 0 0\n")?
+        std.sys.write_text("/proc/9/status", "Tgid:\t9\nUid:\t0\t0\t0\t0\n")?
+        let all = linux_list()?
+        assert [p.pid for p in all] == [7, 9]
+        assert all[0].name == "my-long-process-name" && all[0].comm == "my-long-process" && all[0].own && all[0].start == 99
+        assert all[1].name == "sshd" && !all[1].own && all[1].ppid == 7
+        assert linux_usage(7) is .Some(u) && u.cpu_ns == 50_000_000 && u.rss == 65536
+        assert linux_command(7) == "/opt/my-long-process-name --flag"
+        assert linux_total_memory() == 2_097_152
+    }
+}
+
+test "Linux ports are the listening TCP and unconnected UDP sockets" {
+    let heading = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    let ports: Map<u64, Listener> = Map.new()
+    parse_net(std.bytes.of_str("$heading   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1\n   1: 0100007F:1F91 0100007F:0050 01 00000000:00000000 00:00000000 00000000  1000        0 222 1\n"), false, mut ports)
+    parse_net(std.bytes.of_str("$heading  12: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 333 2\n"), true, mut ports)
+    assert ports.len() == 2
+    assert ports.lookup(111) == .Some(Listener { port: 8080, pid: 0, udp: false })
+    assert ports.lookup(333) == .Some(Listener { port: 5353, pid: 0, udp: true })
+}
+
+/// A zeroed record with bytes written at the given offsets.
+priv fn record(size: u64, parts: [(u64, str)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(size)
+    let all: [u8] = b.slice_mut(0, size)
+    for (at, bytes) in parts { for i in 0..bytes.len() { all[at + i] = bytes.byte(i) } }
+    b
+}
+
+test "macOS records decode, without zombies or the kernel" {
+    let rec = record(KINFO_SIZE, [(0, "\u{2}"), (8, "\u{5}"), (36, "\u{2}"), (40, "\u{7}"), (243, "zsh"), (420, "\u{1}"), (560, "\u{3}")])
+    let .Some(p) = mac_kinfo(rec.view_of(), 1) else { assert false; return }
+    assert p.pid == 7 && p.ppid == 3 && p.start == 2_000_005 && p.own && p.comm == "zsh"
+    assert mac_kinfo(record(KINFO_SIZE, [(36, "\u{5}"), (40, "\u{7}")]).view_of(), 1) is .None
+    assert mac_kinfo(record(KINFO_SIZE, [(36, "\u{2}")]).view_of(), 1) is .None
+    assert mac_args(record(40, [(0, "\u{2}"), (4, "/bin/ls"), (16, "ls"), (19, "-l"), (22, "HOME=/")]).view_of()) == "ls -l"
+}
+
+test "macOS sockets count when listening, or bound and unconnected" {
+    let tcp = record(SOCKINFO_SIZE, [(256, "\u{2}"), (268, "\u{1f}P"), (344, "\u{1}")])
+    assert mac_socket(tcp.view_of(), 9) == .Some(Listener { port: 8016, pid: 9, udp: false })
+    let connected = record(SOCKINFO_SIZE, [(256, "\u{2}"), (268, "\u{1f}P"), (344, "\u{4}")])
+    assert mac_socket(connected.view_of(), 9) is .None
+    let udp = record(SOCKINFO_SIZE, [(180, "\u{11}"), (256, "\u{1}"), (268, "\u{1f}P")])
+    assert mac_socket(udp.view_of(), 9) == .Some(Listener { port: 8016, pid: 9, udp: true })
+}
+
+test "Windows records decode, and rows stop where the table does" {
+    let entry = record(ENTRY_SIZE, [(8, "\u{7}"), (32, "\u{3}"), (44, "n\0o\0d\0e\0.\0E\0X\0E\0")])
+    let .Some(p) = win_entry(entry.view_of()) else { assert false; return }
+    assert p.pid == 7 && p.ppid == 3 && p.name == "node.EXE" && p.comm == "node"
+    assert win_entry(record(ENTRY_SIZE, []).view_of()) is .None
+    // Says three rows, but holds two.
+    let table = record(4 + 24 * 2, [(0, "\u{3}"), (4 + 8, "\u{1f}P"), (4 + 20, "\u{9}"), (28 + 8, "\0P"), (28 + 20, "\u{8}")])
+    assert win_rows(table.view_of(), 24, 8, 20, false) == [Listener { port: 8016, pid: 9, udp: false }, Listener { port: 80, pid: 8, udp: false }]
+}

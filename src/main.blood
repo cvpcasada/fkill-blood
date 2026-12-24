@@ -1,0 +1,152 @@
+/// `fkill`, a cross-platform way to kill processes by name, PID or port. A port in Blood of the
+/// `fkill-cli` npm package. Exits 0 when every input was killed, 1 when one wasn't, and 2 for a bad
+/// command line.
+namespace fkill
+
+/// Kept equal to `package.blood` and `npm/fkill/package.json` by `npm/pack.mjs`.
+pub const VERSION: str = "0.1.0"
+
+/// How long the interactive list gives a process to exit before it suggests force.
+priv const PATIENCE_MS: u64 = 3000
+
+/// Fabulously kill processes. Cross-platform.
+@derive(cli.Command)
+pub struct Cli {
+    /// Process IDs, names, or :ports. Without any, pick from a list.
+    @cli.Command(positional: true, value_name: "pid|name|:port") targets: Vec<str>,
+    /// Force kill
+    @cli.Command(short: "f") force: bool,
+    /// Show process arguments
+    @cli.Command(short: "v") verbose: bool,
+    /// Silently kill and always exit with code 0
+    @cli.Command(short: "s") silent: bool,
+    /// Force kill processes which didn't exit after N seconds
+    @cli.Command(short: "t", last_wins: true, value_name: "N") force_after_timeout: Option<f64>,
+    /// Case-insensitive unless pattern contains uppercase
+    smart_case: bool,
+    /// Force case-sensitive matching
+    case_sensitive: bool,
+}
+
+pub fn Cli.case(c: Cli) -> Case {
+    if c.case_sensitive { .Exact } else if c.smart_case { .Smart } else { .Ignore }
+}
+
+priv const AFTER_HELP: str = """
+Examples:
+  $$ fkill 1337
+  $$ fkill safari
+  $$ fkill :8080
+  $$ fkill 1337 safari :8080
+  $$ fkill
+
+To kill a port, prefix it with a colon. For example: :8080.
+
+Run without arguments to use the interactive mode.
+In interactive mode, 🚦n% indicates high CPU usage and 🐏n% indicates high memory usage.
+Supports fuzzy search in the interactive mode.
+
+The process name is case-insensitive by default.
+"""
+
+/// Asks a yes or no question, yes by default. No answer at all means no.
+priv fn confirm(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("? $question (Y/n) ")?
+    let line = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut line)? == 0 { return false }
+    let answer: str = std.text.lower(std.text.from_utf8_lossy(line.view_of())).trim()
+    answer.is_empty() || answer == "y" || answer == "yes"
+}
+
+priv fn is_interactive() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) }
+
+/// Kills what the command line names.
+pub fn kill_named(c: Cli) -> u8 needs { procs.Processes, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let ignore_case: bool = c.case().ignores(c.targets)
+    let round = kill_all(c.targets, if c.force { .Force } else { .Quit }, ignore_case)?
+    if c.force_after_timeout is .Some(seconds) {
+        if !c.force {
+            round.failures.retain { f => !f.needs_force }
+            let left = wait_for_exit(round.asked.clone(), (seconds * 1000.0).to_u64())
+            // Listed only now, so that no child's PID was reused during the wait.
+            let all = procs.Processes.list()?
+            for p in left {
+                try { kill_one(p, all, .Force, std.os.target() is .Windows)? } catch {
+                    procs.KillError.Gone => continue,
+                    e => round.failures.push(Failure { input: p.name.clone(), text: "Killing process ${p.pid} failed: ${e.text()}" }),
+                }
+            }
+        }
+    }
+    if c.silent || round.failures.is_empty() { return 0 }
+    let stuck: Vec<str> = []
+    for f in round.failures {
+        if f.needs_force { stuck.push(f.input.clone()) } else { std.sys.Stdio.eprintln(f.text) }
+    }
+    if stuck.is_empty() { return 1 }
+    if !is_interactive() {
+        std.sys.Stdio.eprintln("Error killing process. Try `fkill --force ${std.text.join(stuck, " ")}`")
+        return 1
+    }
+    if !confirm("Error killing process. Would you like to use the force?")? { return 1 }
+    let forced = kill_all(stuck, .Force, ignore_case)?
+    for f in forced.failures { std.sys.Stdio.eprintln(f.text) }
+    if forced.failures.is_empty() && stuck.len() == round.failures.len() { 0 } else { 1 }
+}
+
+/// Says why `p` couldn't be killed, and answers the exit code. Already gone is what was wanted.
+priv fn report(p: procs.Proc, e: procs.KillError) -> u8 needs { std.sys.Stdio } {
+    if e is .Gone { return 0 }
+    std.sys.Stdio.eprintln("Killing process ${p.pid} failed: ${e.text()}")
+    1
+}
+
+/// Ends the process picked from the list, asking before it uses force.
+pub fn kill_picked(p: procs.Proc) -> u8 needs { procs.Processes, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    // The list may have been open for hours.
+    if !p.is_alive() { return 0 }
+    let tree: bool = std.os.target() is .Windows
+    let before = procs.Processes.list()?
+    let problem: str = try {
+        kill_one(p, before, .Quit, tree)?
+        if wait_for_exit([p.clone()], PATIENCE_MS).is_empty() { return 0 }
+        "Process didn't exit in ${PATIENCE_MS}ms."
+    } catch {
+        procs.KillError.NeedsForce => "Error killing process.",
+        e => return report(p, e),
+    }
+    if !confirm("$problem Would you like to use the force?")? { return 1 }
+    if !p.is_alive() { return 0 }
+    // The answer may have taken a while too, so its children are listed again.
+    let now = procs.Processes.list()?
+    try { kill_one(p, now, .Force, tree)?; 0 } catch { e => report(p, e) }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+        procs.MacSys, procs.WinSys, procs.SystemProcesses,
+    } {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Cli>("fkill"), VERSION), AFTER_HELP)
+        let c = try { cli.parse_spec<Cli>(spec, std.os.args())? } catch { u => return cli.report(move u) }
+        if c.force_after_timeout is .Some(seconds) {
+            if !(seconds >= 0.0 && seconds <= 1e9) {
+                std.sys.Stdio.eprintln("fkill: --force-after-timeout takes a number of seconds, 0 or more")
+                return 2
+            }
+        }
+        try {
+            if !c.targets.is_empty() { return kill_named(c)? }
+            if !is_interactive() {
+                std.sys.Stdio.eprintln("fkill: name a process, a PID or a :port to kill (picking from the list needs a terminal)")
+                return 2
+            }
+            let picker = Picker.new(gather(c.verbose)?, c.case(), c.verbose)
+            let .Some(p) = pick(mut picker)? else { return 0 }
+            std.sys.Stdio.write_out("✔ Running processes: ${terminal.sanitize(p.name)} ${p.pid}\n")?
+            kill_picked(p)?
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("fkill: $path: $kind"); 1 },
+        }
+    }
+}

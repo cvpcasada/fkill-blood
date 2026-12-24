@@ -1,0 +1,26 @@
+/// `fkill`: find and kill processes by name, PID or port. The root package builds the CLI binary
+/// that `npm/` ships.
+Package {
+    name: "fkill"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    src: "src"
+    entry: "fkill.main"
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "fuzzy", source: .Blood, caps: [] }
+    ]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {
+        windows: Link { libs: ["user32", "iphlpapi"] }
+        symbols: [
+            // macOS
+            "proc_pidinfo", "proc_pidfdinfo", "proc_pidpath", "sysctl", "mach_timebase_info",
+            // Windows
+            "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess", "CloseHandle",
+            "GetLastError", "GetProcessTimes", "K32GetProcessMemoryInfo", "GlobalMemoryStatusEx",
+            "TerminateProcess", "WaitForSingleObject", "GetExtendedTcpTable", "GetExtendedUdpTable",
+            "FindWindowExW", "GetWindow", "GetWindowThreadProcessId", "PostMessageW",
+        ]
+    }
+}

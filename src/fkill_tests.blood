@@ -1,0 +1,188 @@
+namespace fkill
+
+/// A process table that remembers what was killed. PID 40 ignores `Quit`, 50 belongs to
+/// someone else, and 60 has no window to close.
+priv layer FakeProcesses: procs.Processes {
+    let killed: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>([])
+    fn list() -> Vec<procs.Proc> fails { std.sys.IoError } {
+        let dead = std.sync.Shared.with_mutex(killed) { mut k => k.clone() }
+        [p.clone() for p in table() if !dead.contains(p.pid)]
+    }
+    fn find(pid: u32) -> Option<procs.Proc> {
+        if std.sync.Shared.with_mutex(killed, { mut k => k.contains(pid) }) { return .None }
+        for p in move table() { if p.pid == pid { return .Some(p) } }
+        .None
+    }
+    fn usage(pid: u32) -> Option<procs.Usage> { .Some(procs.Usage { cpu_ns: 0, rss: pid.to_u64() * 10 }) }
+    fn command(pid: u32) -> str { "cmd $pid" }
+    fn listeners() -> Vec<procs.Listener> {
+        [
+            procs.Listener { port: 8080, pid: 20, udp: true },
+            procs.Listener { port: 8080, pid: 40, udp: false },
+            procs.Listener { port: 8080, pid: 30, udp: false },
+        ]
+    }
+    fn total_memory() -> u64 { 1000 }
+    fn kill(pid: u32, how: procs.How) fails { procs.KillError } {
+        if pid == 50 { fail .Denied }
+        if pid == 60 && how is .Quit { fail .NeedsForce }
+        if pid == 40 && how is .Quit { return }
+        std.sync.Shared.with_mutex(killed) { mut k => k.push(pid) }
+    }
+}
+
+priv fn proc(pid: u32, ppid: u32, start: u64, name: str) -> procs.Proc {
+    procs.Proc { pid, ppid, start, name: name.clone(), comm: name.clone() }
+}
+
+priv fn table() -> Vec<procs.Proc> {
+    [
+        proc(10, 1, 1, "zsh"), proc(20, 10, 5, "node"), proc(30, 20, 6, "Safari"), proc(40, 20, 7, "stubborn"),
+        proc(50, 1, 8, "root-owned"), proc(60, 1, 9, "daemon"), proc(70, 60, 3, "orphan"),
+    ]
+}
+
+/// Runs a command line and answers its exit code and what it printed to stderr.
+priv fn run(c: Cli) -> (u8, str) needs { procs.Processes, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = kill_named(c)?
+    (code, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+priv fn alive() -> Vec<u32> needs { procs.Processes } fails { std.sys.IoError } { [p.pid for p in procs.Processes.list()?] }
+
+priv fn command(move targets: Vec<str>) -> Cli {
+    Cli { targets, force: false, verbose: false, silent: false, force_after_timeout: .None, smart_case: false, case_sensitive: false }
+}
+
+test "kills by PID, by name in any case, and by the listener on a port" {
+    provide { FakeProcesses, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        assert run(command(["20", "SAFARI"]))? == (0, "")
+        assert alive()? == [10, 40, 50, 60, 70]
+        assert find_targets(":8080", table(), true)[0].pid == 30
+        assert find_targets(":80", table(), true).is_empty()
+        assert find_targets(":99999999999999999999", table(), true).is_empty()
+        assert find_targets("safari", table(), false).is_empty()
+    }
+}
+
+test "one bad input fails the command, but not the other inputs" {
+    provide { FakeProcesses, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let (code, said) = run(command(["nosuch", "root-owned", ":1", "zsh"]))?
+        assert code == 1
+        assert said == "Killing process nosuch failed: Process doesn't exist\nKilling process root-owned failed: Operation not permitted\nCould not find a process that uses port `1`\n"
+        assert !alive()?.contains(10)
+        assert run(Cli { silent: true, ..command(["nosuch"]) })? == (0, "")
+    }
+}
+
+test "force is suggested without a terminal, asked for with one, and needs a yes" {
+    provide { FakeProcesses, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        assert run(command(["daemon"]))? == (1, "Error killing process. Try `fkill --force daemon`\n")
+        std.sys.Stdio.Capture.set_tty(true)
+        // End of input is no answer, so nothing is killed.
+        assert run(command(["daemon"]))?.0 == 1
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert run(command(["daemon"]))?.0 == 1
+        assert alive()?.contains(60)
+        std.sys.Stdio.Capture.feed_text("\n")
+        assert run(command(["daemon"]))?.0 == 0
+        assert !alive()?.contains(60)
+    }
+}
+
+test "--force-after-timeout waits the whole time, then forces only what is left" {
+    provide { FakeProcesses, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        assert run(Cli { force_after_timeout: .Some(1.5), ..command(["zsh", "stubborn", "daemon"]) })? == (0, "")
+        assert std.sys.Clock.now() == 1_500_000_000
+        assert alive()? == [20, 30, 50, 70]
+    }
+}
+
+test "a reused PID is not the process that was asked to exit" {
+    provide { FakeProcesses } {
+        assert proc(20, 10, 5, "node").is_alive()
+        assert !proc(20, 10, 4, "node").is_alive()
+    }
+}
+
+test "a process tree leaves out children older than their parent and survives a PID cycle" {
+    assert [p.pid for p in descendants(table(), proc(10, 1, 1, "zsh"))] == [20, 30, 40]
+    assert descendants(table(), proc(60, 1, 9, "daemon")).is_empty()
+    let cycle = [proc(1, 2, 0, "a"), proc(2, 1, 0, "b")]
+    assert [p.pid for p in descendants(cycle, cycle[0])] == [2]
+    assert ancestors(cycle, 1) == [1, 2]
+    provide { FakeProcesses } {
+        kill_one(proc(10, 1, 1, "zsh"), table(), .Force, true)?
+        assert alive()? == [50, 60, 70]
+    }
+}
+
+test "killing node spares the Node.js that started fkill" {
+    let me: u32 = std.os.current_pid()
+    let all = [proc(900_001, 1, 0, "node"), proc(900_002, 900_001, 0, "sh"), proc(me, 900_002, 0, "fkill"), proc(900_003, 1, 0, "node")]
+    provide { FakeProcesses } { assert [p.pid for p in find_targets("NODE", all, true)] == [900_003] }
+}
+
+test "smart case minds case once any input has a capital" {
+    assert Case.Smart.ignores(["safari", "node"])
+    assert !Case.Smart.ignores(["safari", "Node"])
+    assert Case.Ignore.ignores(["Node"]) && !Case.Exact.ignores(["node"])
+}
+
+priv fn row(pid: u32, name: str, cpu: u64) -> Row { Row { proc: proc(pid, 1, 0, name), cpu, ports: [pid.to_u16()] } }
+
+priv fn found(rows: [Row], term: str) -> Vec<u32> { [rows[i].proc.pid for i in search(rows, term, .Ignore)] }
+
+test "a search ranks equal, prefix, contained, then fuzzy matches" {
+    let rows = [row(1, "xcode", 0), row(2, "my-code", 0), row(3, "Code Helper", 0), row(4, "code", 0), row(5, "c-o-d-e", 0), row(6, "zsh", 0)]
+    assert found(rows, "code") == [4, 3, 1, 2, 5]
+    assert found(rows, "6") == [6]
+    assert found(rows, ":2") == [2]
+    assert found(rows, ":x").is_empty()
+    assert found(rows, "").len() == 6
+}
+
+test "percentages drop a zero decimal" {
+    assert percent(35) == "3.5%" && percent(30) == "3%" && percent(1001) == "100.1%" && percent(4) == "0.4%"
+}
+
+priv fn press(mut s: Picker, code: u32) -> tui.Action {
+    on_event(mut s, terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"")
+}
+
+test "the picker filters, scrolls, and hands back the highlighted process" {
+    let rows = [row(i.to_u32(), "proc$i", if i == 7 { 500 } else { 0 }) for i in 1..=30]
+    rows.push(row(99, "evil\u{1b}[31m", 400))
+    let s = Picker.new(rows, .Ignore, false)
+    let app = tui.TestApp.new<()>(40, 6)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(1).starts_with("❯ proc7 7") && app.row(1).ends_with(":7 🚦50%")
+    assert app.row(2).starts_with("  evil 99")
+    for _ in 0..5 { press(mut s, terminal.KEY_DOWN) }
+    app.draw { mut v => draw(mut s, mut v) }
+    // Four fit, so the sixth is on the last of those lines.
+    assert app.row(4).starts_with("❯ ")
+    for c in "pro3".chars() { press(mut s, c) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(0) == "? Running processes: pro3" && app.row(1).starts_with("❯ proc3 3")
+    assert press(mut s, terminal.KEY_ENTER) is .Quit
+    assert s.chosen is .Some(p) && p.pid == 3
+    let _ = on_event(mut s, terminal.Event.Paste { span: std.bytes.Span { off: 1, len: 2 } }, b"xzz!")
+    assert s.hits.is_empty() && press(mut s, terminal.KEY_ENTER) is .None
+    assert press(mut s, terminal.KEY_ESCAPE) is .Quit
+}
+
+test "a picked process is only forced after a yes, and never once its PID was reused" {
+    provide { FakeProcesses, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        assert kill_picked(proc(20, 10, 5, "node"))? == 0
+        assert std.sys.Clock.now() < 1_000_000_000
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert kill_picked(proc(40, 20, 7, "stubborn"))? == 1 && alive()?.contains(40)
+        assert std.sys.Clock.now() >= 3_000_000_000
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert kill_picked(proc(40, 20, 7, "stubborn"))? == 0 && !alive()?.contains(40)
+        assert kill_picked(proc(50, 1, 8, "root-owned"))? == 1
+        assert kill_picked(proc(30, 20, 1, "Safari"))? == 0 && alive()?.contains(30)
+    }
+}
