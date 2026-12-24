@@ -1,6 +1,5 @@
 /// macOS: `sysctl` for the process table and arguments, `libproc` for paths, usage and sockets.
-/// Offsets are `offsetof` in the macOS SDK's `<sys/sysctl.h>` and `<sys/proc_info.h>`, the same on
-/// arm64 and x86_64.
+/// Offsets are `offsetof` in the macOS SDK's `<sys/sysctl.h>` and `<sys/proc_info.h>`.
 namespace fkill.procs
 
 /// `struct kinfo_proc`.

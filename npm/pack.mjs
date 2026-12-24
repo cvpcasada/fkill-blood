@@ -4,7 +4,7 @@ import {chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 
-const targets = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'];
+const targets = ['darwin-arm64', 'linux-arm64', 'linux-x64', 'win32-x64'];
 const root = new URL('..', import.meta.url);
 const path = relative => fileURLToPath(new URL(relative, root));
 const main = JSON.parse(readFileSync(path('npm/fkill/package.json')));

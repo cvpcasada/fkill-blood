@@ -2,7 +2,7 @@
 
 # fkill-blood
 
-Fabulously kill processes, by name, PID or port. This is [`fkill-cli`](https://github.com/sindresorhus/fkill-cli) rewritten in [Blood](https://blood-lang.org): one native binary for macOS, Linux and Windows that asks the operating system directly instead of running `ps`, `lsof`, `netstat` or `taskkill`.
+Fabulously kill processes, by name, PID or port. This is [`fkill-cli`](https://github.com/sindresorhus/fkill-cli) rewritten in [Blood](https://blood-lang.org): one native binary for macOS (Apple silicon), Linux and Windows that asks the operating system directly instead of running `ps`, `lsof`, `netstat` or `taskkill`.
 
 ```sh
 npm install --global @cyca/fkill-blood

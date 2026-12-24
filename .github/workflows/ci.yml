@@ -25,7 +25,6 @@ jobs:
       matrix:
         include:
           - {platform: darwin-arm64, runner: macos-15, target: macos-arm64}
-          - {platform: darwin-x64, runner: macos-15, target: macos-x64, test-on: macos-15-intel}
           - {platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
           - {platform: linux-x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl}
           - {platform: win32-x64, runner: windows-2025, target: windows-x64, exe: .exe}
@@ -60,12 +59,10 @@ jobs:
 
       - run: blood pkg fetch
       - run: blood test
-      # `--lto full` is also what makes the macos-x64 target link in Blood 0.0.22.
       - run: |
           mkdir -p "dist/bin/${{ matrix.platform }}"
           blood build fkill.main --release --opt s --lto full --target ${{ matrix.target }} -o "$BINARY"
-      - if: ${{ !matrix.test-on }}
-        run: node --test --test-timeout=20000 test/smoke.test.mjs
+      - run: node --test --test-timeout=20000 test/smoke.test.mjs
         env: {FKILL: '${{ env.BINARY }}'}
       - uses: actions/upload-artifact@v4
         with:
@@ -73,23 +70,9 @@ jobs:
           path: ${{ env.BINARY }}
           if-no-files-found: error
 
-  # The Intel Mac binary is built on Apple silicon, as Blood has no Intel Mac compiler.
-  test-darwin-x64:
-    needs: build
-    runs-on: macos-15-intel
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with: {node-version: 24}
-      - uses: actions/download-artifact@v5
-        with: {name: darwin-x64, path: bin}
-      - run: chmod +x bin/fkill && node --test --test-timeout=20000 test/smoke.test.mjs
-        env: {FKILL: bin/fkill}
-
   # A `v*` tag publishes. It needs an NPM_TOKEN secret that can publish to the @cyca scope.
   package:
-    needs: [build, test-darwin-x64]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
