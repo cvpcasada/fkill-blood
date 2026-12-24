@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.22
+  # Without this, x64 builds need a CPU from about 2013 or later, and arm64 builds one from 2018.
+  BLOOD_CPU: generic
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: darwin-arm64, runner: macos-15, target: macos-arm64}
+          - {platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+          - {platform: linux-x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {platform: win32-x64, runner: windows-2025, target: windows-x64, exe: .exe}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BINARY: dist/bin/${{ matrix.platform }}/fkill${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: {node-version: 24}
+
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld musl-dev
+
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
+          & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - run: blood pkg fetch
+      - run: blood test
+      - run: |
+          mkdir -p "dist/bin/${{ matrix.platform }}"
+          blood build fkill.main --release --opt s --lto full --target ${{ matrix.target }} -o "$BINARY"
+      - run: node --test --test-timeout=20000 test/smoke.test.mjs
+        env: {FKILL: '${{ env.BINARY }}'}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: ${{ env.BINARY }}
+          if-no-files-found: error
+
+  # A `v*` tag publishes. It needs an NPM_TOKEN secret that can publish to the @cyca scope.
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: {node-version: 24, registry-url: 'https://registry.npmjs.org'}
+      - uses: actions/download-artifact@v5
+        with: {path: dist/bin}
+      - run: node npm/pack.mjs
+      - uses: actions/upload-artifact@v4
+        with: {name: npm, path: dist/npm}
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p 'require("./npm/fkill/package.json").version')"
+          # The main package goes last, once everything it depends on exists.
+          for dir in dist/npm/fkill-blood-*/ dist/npm/fkill-blood/; do npm publish "./$dir" --access public; done
+        env: {NODE_AUTH_TOKEN: '${{ secrets.NPM_TOKEN }}'}

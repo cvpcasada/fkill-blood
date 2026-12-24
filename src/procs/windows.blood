@@ -1,0 +1,204 @@
+/// Windows: Toolhelp for the process table, IP Helper for ports, and top-level windows for asking
+/// a process to close. Handles and `HWND`s are plain `u64`s. Offsets are the Win64 layouts.
+namespace fkill.procs
+
+/// `PROCESSENTRY32W`, `PROCESS_MEMORY_COUNTERS` and `MEMORYSTATUSEX`.
+pub const ENTRY_SIZE: u64 = 568
+priv const ENTRY_NAME: u64 = 44
+priv const MEMORY_COUNTERS_SIZE: u32 = 72
+priv const MEMORY_STATUS_SIZE: u8 = 64
+
+priv const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const PROCESS_TERMINATE: u32 = 0x1
+/// `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`, which is granted more often than full access.
+priv const PROCESS_WATCH: u32 = 0x10_1000
+priv const ERROR_ACCESS_DENIED: u32 = 5
+priv const ERROR_INVALID_PARAMETER: u32 = 87
+priv const ERROR_INSUFFICIENT_BUFFER: u32 = 122
+priv const AF_INET: u32 = 2
+priv const AF_INET6: u32 = 23
+priv const GW_OWNER: u32 = 4
+priv const WM_CLOSE: u32 = 0x10
+
+pub shareable extern service WinSys {
+    @target(os: "windows")
+    priv fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    @target(os: "windows")
+    priv fn first(h: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW";
+    @target(os: "windows")
+    priv fn next(h: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW";
+    @target(os: "windows")
+    priv fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows")
+    priv fn close(h: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    priv fn last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn times(h: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    @target(os: "windows")
+    priv fn time(mut now: u64) = "GetSystemTimeAsFileTime";
+    @target(os: "windows")
+    priv fn memory(h: u64, @ptr mut counters: [u8], size: u32) -> i32 = "K32GetProcessMemoryInfo";
+    @target(os: "windows")
+    priv fn memory_status(@ptr mut status: [u8]) -> i32 = "GlobalMemoryStatusEx";
+    @target(os: "windows")
+    priv fn terminate(h: u64, code: u32) -> i32 = "TerminateProcess";
+    @target(os: "windows")
+    priv fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    priv fn tcp_table(@ptr mut table: [u8], mut size: u32, order: i32, family: u32, class: i32, reserved: u32) -> u32 = "GetExtendedTcpTable";
+    @target(os: "windows")
+    priv fn udp_table(@ptr mut table: [u8], mut size: u32, order: i32, family: u32, class: i32, reserved: u32) -> u32 = "GetExtendedUdpTable";
+    @target(os: "windows")
+    priv fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    @target(os: "windows")
+    priv fn related_window(window: u64, relation: u32) -> u64 = "GetWindow";
+    @target(os: "windows")
+    priv fn window_pid(window: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    @target(os: "windows")
+    priv fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+}
+
+/// One `PROCESSENTRY32W`, with no start time yet. `None` for the idle process, PID 0.
+pub fn win_entry(b: [u8]) -> Option<Proc> {
+    if b.len() < ENTRY_SIZE || le_u32(b, 8) == 0 { return .None }
+    let units: Vec<u16> = []
+    for i in 0..(ENTRY_SIZE - ENTRY_NAME) / 2 {
+        let unit: u16 = b[ENTRY_NAME + i * 2].to_u16() | (b[ENTRY_NAME + i * 2 + 1].to_u16() << 8)
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    let name: str = std.utf16.utf16_to_utf8_lossy(units)
+    let exe: bool = name.len() > 4 && std.bytes.eq_ignore_ascii_case(name, name.len() - 4, name.len(), ".exe")
+    .Some(Proc { pid: le_u32(b, 8), ppid: le_u32(b, 32), comm: if exe { name[0..name.len() - 4].clone() } else { name.clone() }, name })
+}
+
+/// When the open process `h` was created, and the CPU time it has used, in 100 ns units.
+priv fn win_times(h: u64) -> (u64, u64) needs { WinSys } {
+    if !(std.os.target() is .Windows) { return (0, 0) }
+    let (created, exited, kernel, user): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    if WinSys.times(h, mut created, mut exited, mut kernel, mut user) == 0 { (0, 0) } else { (created, kernel + user) }
+}
+
+/// Visits every process. One this user can't open keeps `start` 0. One that has exited but whose
+/// PID a handle still holds is left out.
+pub fn win_list() -> Vec<Proc> needs { WinSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { fail std.sys.io_of(std.os.ENOSYS, "process table") }
+    let snap: u64 = WinSys.snapshot(2, 0)
+    if snap == INVALID_HANDLE { fail std.sys.io_of(std.os.EIO, "process table") }
+    let entry = std.bytes.Bytes.zeroed(ENTRY_SIZE)
+    let window: [u8] = entry.slice_mut(0, ENTRY_SIZE)
+    // `dwSize`, 568.
+    window[0] = 0x38
+    window[1] = 0x02
+    let out: Vec<Proc> = []
+    let more: bool = WinSys.first(snap, mut window) != 0
+    while more {
+        if win_entry(window) is .Some(p) {
+            let h: u64 = WinSys.open(PROCESS_WATCH, 0, p.pid)
+            let exited: bool = h != 0 && WinSys.wait(h, 0) == 0
+            if h != 0 {
+                p.start = win_times(h).0
+                let _ = WinSys.close(h)
+            }
+            if !exited { out.push(p) }
+        }
+        more = WinSys.next(snap, mut window) != 0
+    }
+    let _ = WinSys.close(snap)
+    out
+}
+
+pub fn win_find(pid: u32) -> Option<Proc> needs { WinSys } {
+    let all = win_list() ?? return .None
+    for p in move all { if p.pid == pid { return .Some(p) } }
+    .None
+}
+
+/// The time now, as `win_times` tells it.
+pub fn win_now() -> u64 needs { WinSys } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let now: u64 = 0
+    WinSys.time(mut now)
+    now
+}
+
+/// `now` is `win_now`.
+pub fn win_usage(p: Proc, now: u64) -> Option<Usage> needs { WinSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    let h: u64 = WinSys.open(PROCESS_WATCH, 0, p.pid)
+    if h == 0 { return .None }
+    let counters: [u8; 72] = [0; 72]
+    let ok: bool = WinSys.memory(h, mut counters, MEMORY_COUNTERS_SIZE) != 0
+    let (created, used) = win_times(h)
+    let _ = WinSys.close(h)
+    .Some(Usage { cpu: lifetime_cpu(used, std.u64.saturating_sub(now, created), 10_000_000), rss: if ok { le_u64(counters, 16) } else { 0 } })
+}
+
+pub fn win_total_memory() -> u64 needs { WinSys } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let status: [u8; 64] = [0; 64]
+    status[0] = MEMORY_STATUS_SIZE
+    if WinSys.memory_status(mut status) == 0 { 0 } else { le_u64(status, 8) }
+}
+
+/// The rows of an IP Helper owner-PID table: a count, then rows of `size` bytes with the
+/// port and PID at these offsets.
+pub fn win_rows(b: [u8], size: u64, port_at: u64, pid_at: u64, udp: bool) -> Vec<Listener> {
+    let rows = [4 + i * size for i in 0..le_u32(b, 0).to_u64() if 4 + (i + 1) * size <= b.len()]
+    [Listener { port: be_port(b, at + port_at), pid: le_u32(b, at + pid_at), udp } for at in rows]
+}
+
+/// One IP Helper table. It can grow between asking for its size and reading it, hence the retries.
+priv fn win_table(udp: bool, family: u32) -> std.bytes.Bytes needs { WinSys } {
+    if !(std.os.target() is .Windows) { return std.bytes.Bytes.new() }
+    let size: u32 = 16 * 1024
+    for _ in 0..8 {
+        let table = std.bytes.Bytes.zeroed(size.to_u64())
+        let window: [u8] = table.slice_mut(0, size.to_u64())
+        // UDP_TABLE_OWNER_PID is 1, TCP_TABLE_OWNER_PID_LISTENER 3.
+        let err: u32 = if udp { WinSys.udp_table(mut window, mut size, 0, family, 1, 0) } else { WinSys.tcp_table(mut window, mut size, 0, family, 3, 0) }
+        if err == 0 { return table }
+        if err != ERROR_INSUFFICIENT_BUFFER { break }
+    }
+    std.bytes.Bytes.new()
+}
+
+pub fn win_listeners() -> Vec<Listener> needs { WinSys } {
+    let out = win_rows(win_table(false, AF_INET).view_of(), 24, 8, 20, false)
+    out.append_copy(win_rows(win_table(false, AF_INET6).view_of(), 56, 20, 52, false))
+    out.append_copy(win_rows(win_table(true, AF_INET).view_of(), 12, 4, 8, true))
+    out.append_copy(win_rows(win_table(true, AF_INET6).view_of(), 28, 20, 24, true))
+    out
+}
+
+/// `Quit` posts `WM_CLOSE` to each of `pid`'s main windows, as `taskkill` does. A window owned by
+/// another is a dialog or an input helper, and closes with its owner.
+pub fn win_kill(pid: u32, how: How) needs { WinSys } fails { KillError } {
+    if !(std.os.target() is .Windows) { fail KillError.Os { code: std.os.ENOSYS } }
+    if how is .Force {
+        let h: u64 = WinSys.open(PROCESS_TERMINATE, 0, pid)
+        if h == 0 { fail win_error(WinSys.last_error()) }
+        let ok: bool = WinSys.terminate(h, 1) != 0
+        let err: u32 = WinSys.last_error()
+        let _ = WinSys.close(h)
+        if !ok { fail win_error(err) }
+        return
+    }
+    let asked: bool = false
+    let denied: bool = false
+    let window: u64 = WinSys.next_window(0, 0, 0, 0)
+    while window != 0 {
+        let owner: u32 = 0
+        let _ = WinSys.window_pid(window, mut owner)
+        if owner == pid && WinSys.related_window(window, GW_OWNER) == 0 {
+            if WinSys.post(window, WM_CLOSE, 0, 0) != 0 { asked = true } else { denied = true }
+        }
+        window = WinSys.next_window(0, window, 0, 0)
+    }
+    if !asked { fail (if denied { KillError.Denied } else { KillError.NeedsForce }) }
+}
+
+priv fn win_error(code: u32) -> KillError {
+    if code == ERROR_ACCESS_DENIED { .Denied } else if code == ERROR_INVALID_PARAMETER { .Gone } else { .Os { code: code.to_i32() } }
+}

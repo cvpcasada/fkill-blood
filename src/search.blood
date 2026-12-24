@@ -1,0 +1,55 @@
+/// What the interactive list shows, in which order, and what a search keeps.
+namespace fkill
+
+/// A listed process. Percentages are in tenths, so 35 is 3.5%.
+pub struct Row {
+    proc: procs.Proc,
+    cpu: u64 = 0,
+    memory: u64 = 0,
+    ports: Vec<u16> = [],
+    command: str = "",
+}
+
+/// Helper processes come and go with their app, so killing one is rarely what anyone wants.
+pub fn is_helper(name: str) -> bool {
+    name.ends_with("-helper") || name.ends_with("Helper") || name.ends_with("HelperApp")
+}
+
+/// The most likely targets first: the terminal fkill probably runs in goes last, then the most
+/// CPU and memory, then by name.
+pub fn by_interest(a: Row, b: Row) -> Ordering {
+    a.proc.name.starts_with("iTerm").cmp(b.proc.name.starts_with("iTerm"))
+        .then((b.cpu + b.memory).cmp(a.cpu + a.memory))
+        .then(std.text.lower(a.proc.name).cmp(std.text.lower(b.proc.name)))
+}
+
+/// The indices of the `rows` that `term` finds, best first: all of them for no term, a `:port`, an
+/// exact PID, or else names that equal it, start with it, contain it, and lastly resemble it.
+pub fn search(rows: [Row], term: str, case: Case) -> Vec<u64> {
+    if term.is_empty() { return [i for i in 0..rows.len()] }
+    if term.starts_with(":") {
+        let port: u64 = std.num.parse_u64(term[1..term.len()]) ?? return []
+        return [i for i in 0..rows.len() if (for p in rows[i].ports { if p.to_u64() == port { break true } } else { false })]
+    }
+    let pid: u64 = std.num.parse_u64(term) ?? 0
+    for i in 0..rows.len() { if rows[i].proc.pid.to_u64() == pid { return [i] } }
+    let fold: bool = case.ignores([term.clone()])
+    let want: str = if fold { std.text.lower(term) } else { term.clone() }
+    // Lower sorts first. A fuzzy score counts down from 0 there, so it can't reach the other ranks.
+    let ranked: Vec<(i64, u64)> = []
+    let fuzzy_ = fuzzy.Matcher.new(.Insensitive)
+    for i in 0..rows.len() {
+        let name: str = if fold { std.text.lower(rows[i].proc.name) } else { rows[i].proc.name.clone() }
+        if name == want { ranked.push((std.i64.MIN, i)) }
+        else if name.starts_with(want) { ranked.push((std.i64.MIN + 1, i)) }
+        else if name.contains(want) { ranked.push((std.i64.MIN + 2, i)) }
+        else if fuzzy_.score_only(term, name) is .Some(score) { ranked.push((-score, i)) }
+    }
+    ranked.sort()
+    [i for (_, i) in ranked]
+}
+
+/// `35` is `3.5%`, `30` is `3%`.
+pub fn percent(tenths: u64) -> str {
+    if tenths % 10 == 0 { "${tenths / 10}%" } else { "${tenths / 10}.${tenths % 10}%" }
+}

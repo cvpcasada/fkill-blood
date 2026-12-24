@@ -1,0 +1,172 @@
+/// Linux: everything comes from `/proc`, read through `std.sys.Fs`, so tests can hand it a fake one.
+namespace fkill.procs
+
+/// `USER_HZ`, the unit of `/proc/<pid>/stat`'s times. Every Linux architecture Blood targets uses 100.
+priv const TICKS_PER_SECOND: u64 = 100
+
+/// What `/proc/<pid>/stat` says, in its own units.
+pub struct Stat { comm: str, state: u8, ppid: u32, cpu_ticks: u64, start_ticks: u64 }
+
+/// Reads `path` whole into `buf`, or answers `false`. A process may exit at any moment, so a
+/// missing file is ordinary.
+priv fn slurp(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    try { std.sys.Fs.read_into(path, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The number that starts at `b[at]`, or 0.
+priv fn digits(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..b.len() {
+        if b[i] < '0' || b[i] > '9' { break }
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (b[i] - '0').to_u64())
+    }
+    n
+}
+
+/// Where each space-separated word of `b[from..to]` starts.
+priv fn words(b: [u8], from: u64, to: u64) -> Vec<u64> {
+    [i for i in from..to if b[i] > ' ' && (i == from || b[i - 1] <= ' ')]
+}
+
+/// The name sits between the first `(` and the last `)`: a process can put `)` in its own name.
+pub fn parse_stat(b: [u8]) -> Option<Stat> {
+    let open: u64 = for i in 0..b.len() { if b[i] == '(' { break i } } else { return .None }
+    let close: u64 = b.len()
+    while close > open && b[close - 1] != ')' { close -= 1 }
+    if close == open { return .None }
+    let w = words(b, close, b.len())
+    if w.len() < 20 { return .None }
+    .Some(Stat {
+        comm: std.text.from_utf8_lossy(b[open + 1..close - 1]),
+        state: b[w[0]],
+        ppid: digits(b, w[1]).to_u32(),
+        cpu_ticks: digits(b, w[11]) + digits(b, w[12]),
+        start_ticks: digits(b, w[19]),
+    })
+}
+
+/// The first number, or for `Uid` the second (effective) one, on a `Key:` line.
+pub fn field(b: [u8], key: str, nth: u64) -> Option<u64> {
+    let at: u64 = 0
+    while at < b.len() {
+        let end: u64 = for i in at..b.len() { if b[i] == '\n' { break i } } else { b.len() }
+        if end - at > key.len() && b[at..at + key.len()].eq(key) && b[at + key.len()] == ':' {
+            let w = words(b, at + key.len() + 1, end)
+            return if nth < w.len() { .Some(digits(b, w[nth])) } else { .None }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// This user's effective uid.
+pub fn linux_uid() -> u64 needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    if slurp("/proc/self/status", mut buf) { field(buf.view_of(), "Uid", 1) ?? std.u64.MAX } else { std.u64.MAX }
+}
+
+/// `None` once `pid` has exited, zombies included. `me` is this user's uid.
+pub fn linux_find(pid: u32, me: u64) -> Option<Proc> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    if !slurp("/proc/$pid/stat", mut buf) { return .None }
+    let st = parse_stat(buf.view_of())?
+    if st.state == 'Z' || st.state == 'X' { return .None }
+    // `/proc/<tid>` opens for a thread too, but only a process can be listed or killed by name.
+    if !slurp("/proc/$pid/status", mut buf) || field(buf.view_of(), "Tgid", 0) != .Some(pid.to_u64()) { return .None }
+    let own: bool = field(buf.view_of(), "Uid", 1) == .Some(me)
+    // Only the owner may read `exe`. Anyone may read the command line, whose first word is close.
+    let exe: str = try { std.sys.Fs.read_link("/proc/$pid/exe")? } catch {
+        std.sys.IoError { .. } => {
+            let _ = slurp("/proc/$pid/cmdline", mut buf)
+            let end: u64 = for i in 0..buf.len() { if buf.view_of()[i] == 0 { break i } } else { buf.len() }
+            std.text.from_utf8_lossy(buf.view_of()[0..end])
+        },
+    }
+    // The kernel marks an executable replaced while running, such as by an upgrade.
+    let file: str = basename(exe)
+    if file.ends_with(" (deleted)") { file = file[0..file.len() - 10].clone() }
+    .Some(Proc { pid, ppid: st.ppid, start: st.start_ticks, own, name: display_name(st.comm, file), comm: st.comm.clone() })
+}
+
+/// Every numeric directory in `/proc`.
+priv fn linux_pids() -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list("/proc")?
+    [std.num.parse_u64(e.name) ?? 0 for e in entries if e.name.byte(0) >= '1' && e.name.byte(0) <= '9'].map { pid => pid.to_u32() }
+}
+
+pub fn linux_list() -> Vec<Proc> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let me: u64 = linux_uid()
+    let out: Vec<Proc> = []
+    for pid in linux_pids()? {
+        if linux_find(pid, me) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+/// The ticks since boot, which is what a process's start counts from.
+pub fn linux_uptime() -> u64 needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    // `seconds.hundredths`, then the idle time.
+    if !slurp("/proc/uptime", mut buf) { return 0 }
+    let b: [u8] = buf.view_of()
+    let dot: u64 = for i in 0..b.len() { if b[i] == '.' { break i } } else { return 0 }
+    digits(b, 0) * TICKS_PER_SECOND + digits(b, dot + 1)
+}
+
+/// `now` is `linux_uptime`.
+pub fn linux_usage(p: Proc, now: u64) -> Option<Usage> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    if !slurp("/proc/${p.pid}/stat", mut buf) { return .None }
+    let ticks: u64 = parse_stat(buf.view_of())?.cpu_ticks
+    if !slurp("/proc/${p.pid}/status", mut buf) { return .None }
+    // A kernel thread has no `VmRSS`.
+    .Some(Usage { cpu: lifetime_cpu(ticks, std.u64.saturating_sub(now, p.start), TICKS_PER_SECOND), rss: (field(buf.view_of(), "VmRSS", 0) ?? 0) * 1024 })
+}
+
+pub fn linux_command(pid: u32) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    if !slurp("/proc/$pid/cmdline", mut buf) { return "" }
+    std.text.from_utf8_lossy(buf.view_of()).replace("\0", " ").trim()
+}
+
+/// Joins `/proc/net`'s open ports with the sockets in every `/proc/<pid>/fd` this user may read.
+pub fn linux_listeners() -> Vec<Listener> needs { std.sys.Fs } {
+    let ports: Map<u64, Listener> = Map.new()
+    let buf = std.bytes.Bytes.with_capacity(64 * 1024)
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        if slurp("/proc/net/$table", mut buf) { parse_net(buf.view_of(), table.starts_with("udp"), mut ports) }
+    }
+    let out: Vec<Listener> = []
+    if ports.len() == 0 { return out }
+    for pid in linux_pids() ?? return out {
+        let fds = std.sys.Fs.list("/proc/$pid/fd") ?? continue
+        for fd in fds {
+            let link = std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}") ?? continue
+            if !link.starts_with("socket:[") { continue }
+            if ports.lookup(digits(link, 8)) is .Some(l) { out.push(Listener { pid, ..l }) }
+        }
+    }
+    out
+}
+
+/// Adds a `/proc/net` table's listening TCP or unconnected UDP sockets to `ports`, by inode.
+pub fn parse_net(b: [u8], udp: bool, mut ports: Map<u64, Listener>) {
+    let at: u64 = 0
+    while at < b.len() {
+        let end: u64 = for i in at..b.len() { if b[i] == '\n' { break i } } else { b.len() }
+        let w = words(b, at, end)
+        at = end + 1
+        // `sl local remote st ..`, where an address is `HEX:PORT` and `st` is 0A for LISTEN, 07 for
+        // an unconnected UDP socket. The heading's `st` is neither.
+        if w.len() < 10 || !b[w[3]..w[3] + 2].eq(if udp { "07" } else { "0A" }) { continue }
+        let port: u16 = 0
+        for c in b[w[2] - 5..w[2] - 1] { port = port * 16 + (if c <= '9' { c - '0' } else { c - 'A' + 10 }).to_u16() }
+        if port != 0 { ports.insert(digits(b, w[9]), Listener { port, pid: 0, udp }) }
+    }
+}
+
+pub fn linux_total_memory() -> u64 needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    if slurp("/proc/meminfo", mut buf) { (field(buf.view_of(), "MemTotal", 0) ?? 0) * 1024 } else { 0 }
+}

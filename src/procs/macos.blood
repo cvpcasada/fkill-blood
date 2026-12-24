@@ -1,0 +1,202 @@
+/// macOS: `sysctl` for the process table and arguments, `libproc` for paths, usage and sockets.
+/// Offsets are `offsetof` in the macOS SDK's `<sys/sysctl.h>` and `<sys/proc_info.h>`.
+namespace fkill.procs
+
+/// `struct kinfo_proc`.
+pub const KINFO_SIZE: u64 = 648
+priv const KINFO_STAT: u64 = 36
+priv const KINFO_PID: u64 = 40
+priv const KINFO_COMM: u64 = 243
+priv const KINFO_COMM_MAX: u64 = 17
+priv const KINFO_EUID: u64 = 420
+priv const KINFO_PPID: u64 = 560
+priv const SZOMB: u8 = 5
+
+/// `struct proc_taskinfo` and `struct socket_fdinfo`.
+priv const TASKINFO_SIZE: u64 = 96
+pub const SOCKINFO_SIZE: u64 = 792
+priv const FDINFO_SIZE: u64 = 8
+
+/// `struct proc_threadinfo`.
+pub const THREADINFO_SIZE: u64 = 112
+priv const TH_FLAGS_IDLE: u32 = 2
+
+priv const PROC_PIDLISTFDS: i32 = 1
+priv const PROC_PIDTASKINFO: i32 = 4
+priv const PROC_PIDTHREADINFO: i32 = 5
+priv const PROC_PIDLISTTHREADS: i32 = 6
+priv const PROC_PIDFDSOCKETINFO: i32 = 3
+priv const PROX_FDTYPE_SOCKET: u32 = 2
+priv const PIDPATH_MAX: u64 = 4096
+
+pub shareable extern service MacSys {
+    @target(os: "macos")
+    priv fn sysctl(mut mib: [i32], @ptr mut out: [u8], mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    priv fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut buf: [u8], size: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    priv fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, @ptr mut buf: [u8], size: i32) -> i32 = "proc_pidfdinfo";
+    @target(os: "macos")
+    priv fn proc_pidpath(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath";
+}
+
+/// `sysctl(mib)`'s answer. `want` is a first guess at its size, doubled while the answer doesn't fit.
+priv fn mac_sysctl(mib: [i32], want: u64) -> std.bytes.Bytes needs { MacSys } fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    loop (cap: u64 = want) {
+        let out = std.bytes.Bytes.zeroed(cap)
+        let names: Vec<i32> = mib.to_vec()
+        let len: u64 = cap
+        let window: [u8] = out.slice_mut(0, cap)
+        let full: bool = try { let _ = MacSys.sysctl(mut names, mut window, mut len, 0, 0)?; false } catch {
+            std.os.Errno { code } if code == std.os.ENOMEM && cap < 256 * 1024 * 1024 => true,
+            _ => ?,
+        }
+        if !full { out.truncate(len); break out }
+        continue(cap * 2)
+    }
+}
+
+/// One `kinfo_proc`, unless it is a zombie or the kernel itself. `me` is this user's uid.
+pub fn mac_kinfo(rec: [u8], me: u32) -> Option<Proc> {
+    if rec.len() < KINFO_SIZE || rec[KINFO_STAT] == SZOMB || le_u32(rec, KINFO_PID) == 0 { return .None }
+    let comm = c_str(rec[KINFO_COMM..KINFO_COMM + KINFO_COMM_MAX])
+    .Some(Proc {
+        pid: le_u32(rec, KINFO_PID),
+        ppid: le_u32(rec, KINFO_PPID),
+        start: le_u64(rec, 0) * 1_000_000 + le_u32(rec, 8).to_u64(),
+        own: le_u32(rec, KINFO_EUID) == me,
+        name: comm.clone(),
+        comm,
+    })
+}
+
+/// The text before the first NUL.
+priv fn c_str(b: [u8]) -> str {
+    let end: u64 = for i in 0..b.len() { if b[i] == 0 { break i } } else { b.len() }
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+/// Fills in the full executable name, which `comm` cuts at 16 bytes.
+priv fn mac_named(move p: Proc, mut path: std.bytes.Bytes) -> Proc needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return p }
+    let window: [u8] = path.slice_mut(0, PIDPATH_MAX)
+    let n: i32 = MacSys.proc_pidpath(p.pid.to_i32(), mut window, PIDPATH_MAX.to_u32())
+    if n > 0 { p.name = display_name(p.comm, basename(std.text.from_utf8_lossy(path.view_of()[0..n.to_u64()]))) }
+    p
+}
+
+/// The effective uid of `pid`'s record, read before anything else to know which processes are ours.
+priv fn mac_uid() -> u32 needs { MacSys } {
+    let rec = mac_sysctl([1, 14, 1, std.os.current_pid().to_i32()], KINFO_SIZE) ?? return std.u32.MAX
+    le_u32(rec.view_of(), KINFO_EUID)
+}
+
+pub fn mac_list() -> Vec<Proc> needs { MacSys } fails { std.sys.IoError } {
+    let me: u32 = mac_uid()
+    // CTL_KERN, KERN_PROC, KERN_PROC_ALL
+    let table = try { mac_sysctl([1, 14, 0], 1024 * KINFO_SIZE)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "process table"),
+    }
+    let path = std.bytes.Bytes.zeroed(PIDPATH_MAX)
+    let out: Vec<Proc> = []
+    for i in 0..table.len() / KINFO_SIZE {
+        if mac_kinfo(table.view_of()[i * KINFO_SIZE..(i + 1) * KINFO_SIZE], me) is .Some(p) { out.push(mac_named(p, mut path)) }
+    }
+    out
+}
+
+pub fn mac_find(pid: u32) -> Option<Proc> needs { MacSys } {
+    let rec = mac_sysctl([1, 14, 1, pid.to_i32()], KINFO_SIZE) ?? return .None
+    let path = std.bytes.Bytes.zeroed(PIDPATH_MAX)
+    .Some(mac_named(mac_kinfo(rec.view_of(), mac_uid())?, mut path))
+}
+
+pub fn mac_usage(pid: u32) -> Option<Usage> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let info: [u8; 96] = [0; 96]
+    if MacSys.proc_pidinfo(pid.to_i32(), PROC_PIDTASKINFO, 0, mut info, TASKINFO_SIZE.to_i32()) != TASKINFO_SIZE.to_i32() { return .None }
+    .Some(Usage { cpu: mac_cpu(pid.to_i32()), rss: le_u64(info, 8) })
+}
+
+/// What `ps` shows as `%cpu`: the sum of the kernel's running average for each thread.
+priv fn mac_cpu(pid: i32) -> u64 needs { MacSys } {
+    let threads = mac_pid_list(pid, PROC_PIDLISTTHREADS, 8)
+    let info: [u8; 112] = [0; 112]
+    let tenths: u64 = 0
+    for i in 0..threads.len() / 8 {
+        if MacSys.proc_pidinfo(pid, PROC_PIDTHREADINFO, le_u64(threads.view_of(), i * 8), mut info, THREADINFO_SIZE.to_i32()) == THREADINFO_SIZE.to_i32() { tenths += mac_thread_cpu(info) }
+    }
+    tenths
+}
+
+/// A `proc_threadinfo`'s CPU use in tenths of a percent. An idle thread's is left over.
+pub fn mac_thread_cpu(info: [u8]) -> u64 {
+    if le_u32(info, 28) & TH_FLAGS_IDLE != 0 { 0 } else { le_u32(info, 16).to_u64() }
+}
+
+pub fn mac_command(pid: u32) -> str needs { MacSys } {
+    // CTL_KERN, KERN_PROCARGS2. The kernel answers up to its 1 MiB argument limit.
+    let args = mac_sysctl([1, 49, pid.to_i32()], 1024 * 1024) ?? return ""
+    mac_args(args.view_of())
+}
+
+/// `KERN_PROCARGS2` as one line: `argc`, the executable path, NUL padding, then `argc` strings.
+pub fn mac_args(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 4
+    while at < b.len() && b[at] != 0 { at += 1 }
+    while at < b.len() && b[at] == 0 { at += 1 }
+    let left: u32 = le_u32(b, 0)
+    while left > 0 && at < b.len() {
+        if b[at] != 0 { out.push_byte(b[at]) } else { left -= 1; if left > 0 { out.push_byte(' ') } }
+        at += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `proc_pidinfo`'s list of a process's files or threads, empty when it won't tell.
+priv fn mac_pid_list(pid: i32, flavor: i32, item: u64) -> std.bytes.Bytes needs { MacSys } {
+    loop (cap: u64 = 1024 * item) {
+        let out = std.bytes.Bytes.zeroed(cap)
+        let window: [u8] = out.slice_mut(0, cap)
+        let n: i32 = MacSys.proc_pidinfo(pid, flavor, 0, mut window, cap.to_i32())
+        // A full buffer may have been cut short, so it grows and asks again.
+        if n <= 0 || n.to_u64() < cap || cap >= 64 * 1024 * 1024 { out.truncate(std.num.max(n, 0).to_u64()); break out }
+        continue(cap * 2)
+    }
+}
+
+pub fn mac_listeners() -> Vec<Listener> needs { MacSys } {
+    let out: Vec<Listener> = []
+    if !(std.os.target() is .MacOs) { return out }
+    let table = mac_sysctl([1, 14, 0], 1024 * KINFO_SIZE) ?? return out
+    let info: [u8; 792] = [0; 792]
+    for i in 0..table.len() / KINFO_SIZE {
+        let pid: i32 = le_u32(table.view_of(), i * KINFO_SIZE + KINFO_PID).to_i32()
+        let fds = mac_pid_list(pid, PROC_PIDLISTFDS, FDINFO_SIZE)
+        for k in 0..fds.len() / FDINFO_SIZE {
+            if le_u32(fds.view_of(), k * FDINFO_SIZE + 4) != PROX_FDTYPE_SOCKET { continue }
+            let fd: i32 = le_u32(fds.view_of(), k * FDINFO_SIZE).to_i32()
+            if MacSys.proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, mut info, SOCKINFO_SIZE.to_i32()) != SOCKINFO_SIZE.to_i32() { continue }
+            if mac_socket(info, pid.to_u32()) is .Some(l) { out.push(l) }
+        }
+    }
+    out
+}
+
+/// A `socket_fdinfo` as a listener: TCP in `LISTEN`, or UDP bound to a port but not connected.
+pub fn mac_socket(b: [u8], pid: u32) -> Option<Listener> {
+    let kind: u32 = le_u32(b, 256)
+    let udp: bool = kind == 1 && le_u32(b, 180) == 17
+    let tcp: bool = kind == 2 && le_u32(b, 344) == 1
+    let port: u16 = be_port(b, 268)
+    if port == 0 || !(tcp || udp && be_port(b, 264) == 0) { return .None }
+    .Some(Listener { port, pid, udp })
+}
+
+pub fn mac_total_memory() -> u64 needs { MacSys } {
+    // CTL_HW, HW_MEMSIZE
+    let v = mac_sysctl([6, 24], 8) ?? return 0
+    le_u64(v.view_of(), 0)
+}

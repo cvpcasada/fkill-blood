@@ -1,0 +1,143 @@
+/// Which processes an input names, and how they are ended.
+namespace fkill
+
+/// How names are compared. `Smart` minds case once any input has a capital.
+@derive(Copy, std.Eq, std.Show)
+pub enum Case { Ignore, Smart, Exact }
+
+pub fn Case.ignores(c: Case, inputs: [str]) -> bool {
+    match c {
+        .Ignore => true,
+        .Smart => !(for s in inputs { if std.text.find_byte_from(s, 0, { b => b >= 'A' && b <= 'Z' }) is .Some(_) { break true } } else { false }),
+        .Exact => false,
+    }
+}
+
+/// An input none of whose processes could be ended, and why.
+pub struct Failure { input: str, text: str, needs_force: bool = false }
+
+/// The processes that may still need force, and the inputs that failed.
+pub struct Round { asked: Vec<procs.Proc>, failures: Vec<Failure> }
+
+/// The processes `input` names: a PID, a `:port`, or a whole process name. A port names one
+/// process, the listener before a UDP socket, then the oldest PID, which is the parent when a
+/// server shares its socket with workers.
+pub fn find_targets(input: str, all: [procs.Proc], ignore_case: bool) -> Vec<procs.Proc> needs { procs.Processes } {
+    if input.starts_with(":") {
+        let port: u64 = std.num.parse_u64(input[1..input.len()]) ?? return []
+        let best: Option<procs.Listener> = .None
+        for l in procs.Processes.listeners() {
+            if l.port.to_u64() != port { continue }
+            if best is .Some(b) { if (b.udp, b.pid) <= (l.udp, l.pid) { continue } }
+            best = .Some(l)
+        }
+        let .Some(owner) = best else { return [] }
+        return [p.clone() for p in all if p.pid == owner.pid]
+    }
+    // No process has PID 0, so it can stand for "not a number".
+    let pid: u64 = std.num.parse_u64(input) ?? 0
+    if pid != 0 { return [p.clone() for p in all if p.pid.to_u64() == pid] }
+    let want: str = if ignore_case { std.text.lower(input) } else { input.clone() }
+    let hits = [p.clone() for p in all if if ignore_case { std.text.lower(p.name) == want || std.text.lower(p.comm) == want } else { p.name == want || p.comm == want }]
+    // `fkill node` spares the Node.js processes it was itself started from, such as npx.
+    if want == "node" || want == "node.exe" {
+        let line = ancestors(all, std.os.current_pid())
+        hits.retain { p => !line.contains(p.pid) }
+    }
+    hits
+}
+
+/// `pid` and each parent above it. A cycle, which reused PIDs can fake, ends the walk.
+pub fn ancestors(all: [procs.Proc], pid: u32) -> Vec<u32> {
+    let line: Vec<u32> = []
+    let at: u32 = pid
+    while !line.contains(at) {
+        line.push(at)
+        at = for p in all { if p.pid == at { break p.ppid } } else { at }
+    }
+    line
+}
+
+/// Everything `root` started, and everything those started, parents first. A process older than
+/// its "parent" was orphaned, and its parent's PID reused. fkill itself is never included.
+pub fn descendants(all: [procs.Proc], root: procs.Proc) -> Vec<procs.Proc> {
+    let tree: Vec<procs.Proc> = []
+    let parent = root.clone()
+    let at: u64 = 0
+    loop {
+        for p in all {
+            if p.ppid != parent.pid || p.start < parent.start || p.pid == std.os.current_pid() || p.pid == root.pid { continue }
+            if !(for t in tree { if t.pid == p.pid { break true } } else { false }) { tree.push(p.clone()) }
+        }
+        if at == tree.len() { break tree }
+        parent = tree[at].clone()
+        at += 1
+    }
+}
+
+/// Ends one process. On Windows its children go first, as they would outlive it there, and
+/// closing any window in the tree counts as asking.
+pub fn kill_one(p: procs.Proc, all: [procs.Proc], how: procs.How, tree: bool) needs { procs.Processes } fails { procs.KillError } {
+    let asked: bool = false
+    if tree {
+        let children = descendants(all, p)
+        children.reverse()
+        for child in children {
+            // Only the process that was named has to succeed.
+            if (try procs.Processes.kill(child.pid, how)) is .Ok(_) { asked = true }
+        }
+    }
+    try { procs.Processes.kill(p.pid, how)? } catch {
+        e => if !(asked && e is .NeedsForce) { fail e },
+    }
+}
+
+/// Ends what every input names. An input succeeds when any of its processes could be signalled,
+/// as with `pkill`: `fkill node` shouldn't fail over another user's Node.js.
+pub fn kill_all(inputs: [str], how: procs.How, ignore_case: bool) -> Round needs { procs.Processes } fails { std.sys.IoError } {
+    let all = procs.Processes.list()?
+    let round = Round { asked: [], failures: [] }
+    for input in inputs {
+        let targets = find_targets(input, all, ignore_case)
+        if targets.is_empty() {
+            let text: str = if input.starts_with(":") {
+                "Could not find a process that uses port `${input[1..input.len()]}`"
+            } else {
+                "Killing process $input failed: Process doesn't exist"
+            }
+            round.failures.push(Failure { input: input.clone(), text })
+            continue
+        }
+        let done: u64 = 0
+        let first: Option<procs.KillError> = .None
+        for p in move targets {
+            // Asked to kill itself, fkill does nothing, successfully.
+            if p.pid == std.os.current_pid() { done += 1; continue }
+            let failed: Option<procs.KillError> = try { kill_one(p, all, how, std.os.target() is .Windows)?; .None } catch { e => .Some(e) }
+            // Gone means it exited by itself since the listing.
+            if failed is .None | .Some(.Gone) { done += 1 } else if first is .None { first = failed }
+            if failed is .None | .Some(.NeedsForce) { round.asked.push(p) }
+        }
+        if done == 0 {
+            if first is .Some(e) {
+                round.failures.push(Failure { input: input.clone(), text: "Killing process $input failed: ${e.text()}", needs_force: e is .NeedsForce })
+            }
+        }
+    }
+    round
+}
+
+/// Which of `ps` are still running after at most `ms`. It looks often at first, as most processes
+/// exit within milliseconds, then less and less.
+pub fn wait_for_exit(move ps: Vec<procs.Proc>, ms: u64) -> Vec<procs.Proc> needs { procs.Processes, std.sys.Clock } {
+    let gap: u64 = 5
+    let left: u64 = ms
+    loop {
+        let nap: u64 = std.num.min(gap, left)
+        std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
+        ps = [p.clone() for p in ps if p.is_alive()]
+        left -= nap
+        if left == 0 || ps.is_empty() { break ps }
+        gap = std.num.min(gap * 2, 1280)
+    }
+}

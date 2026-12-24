@@ -1,0 +1,30 @@
+{
+  "name": "@cyca/fkill-blood",
+  "version": "0.1.0",
+  "description": "Fabulously kill processes. Native, cross-platform, and written in Blood",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cvpcasada/fkill-blood.git"
+  },
+  "bin": {
+    "fkill": "bin.js"
+  },
+  "files": [
+    "bin.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "cli",
+    "fkill",
+    "kill",
+    "process",
+    "port",
+    "taskkill",
+    "pkill",
+    "interactive",
+    "native"
+  ]
+}

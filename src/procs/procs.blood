@@ -1,0 +1,160 @@
+/// The process table as the rest of the program sees it. `Processes` is the one door to the
+/// machine: `SystemProcesses` answers it from each OS's own kernel interfaces, and tests answer
+/// it from memory.
+namespace fkill.procs
+
+/// One process. A PID with its `start` names one process for good: a reused PID starts later.
+pub struct Proc {
+    pid: u32,
+    ppid: u32 = 0,
+    /// When it started, in the OS's own unit. 0 where the OS won't tell this user.
+    start: u64 = 0,
+    /// Whether the user running fkill owns it (always true on Windows).
+    own: bool = true,
+    /// The executable's file name, which is what lists show.
+    name: str,
+    /// The kernel's name for it, or on Windows `name` without `.exe`. Also matched by name.
+    comm: str,
+}
+
+/// CPU use in tenths of a percent of one core, and the bytes of memory held. The CPU use is an
+/// average, so that nothing has to wait for a measurement: on macOS the kernel's own, over up to the
+/// last minute, and elsewhere over the process's whole life, as Linux's `ps` shows it.
+@derive(Copy)
+pub struct Usage { cpu: u64 = 0, rss: u64 = 0 }
+
+/// The average CPU use of a process that has run for `age` and used `used`, both in units of which a
+/// second has `second`. The first second counts as a whole one, or merely starting would look busy.
+pub fn lifetime_cpu(used: u64, age: u64, second: u64) -> u64 { used * 1000 / std.num.max(age, second) }
+
+/// A port a process listens on (TCP) or is bound to (UDP).
+@derive(Copy, std.Eq, std.Show)
+pub struct Listener { port: u16, pid: u32, udp: bool }
+
+/// `Quit` asks a process to exit and lets it clean up. `Force` ends it at once.
+@derive(Copy, std.Eq, std.Show)
+pub enum How { Quit, Force }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum KillError {
+    Gone,
+    Denied,
+    /// Windows only: no window to ask, so only `Force` can end it.
+    NeedsForce,
+    Os { code: i32 },
+}
+
+/// `KillError` in words, to follow "Killing process X failed:".
+pub fn KillError.text(e: KillError) -> str {
+    match e {
+        .Gone => "Process doesn't exist",
+        .Denied => "Operation not permitted",
+        .NeedsForce => "It has no window to close, so it can only be killed with --force",
+        .Os { code } => "OS error $code",
+    }
+}
+
+pub service Processes {
+    /// Every process that hasn't exited. A zombie has.
+    fn list() -> Vec<Proc> fails { std.sys.IoError };
+    fn find(pid: u32) -> Option<Proc>;
+    /// What each of `ps` uses, in the same order: 0 where the OS won't tell this user.
+    fn usage(ps: [Proc]) -> Vec<Usage>;
+    /// The full command line, or "" where the OS won't tell this user (always on Windows).
+    fn command(pid: u32) -> str;
+    /// Every open port whose process this user may see.
+    fn listeners() -> Vec<Listener>;
+    fn total_memory() -> u64;
+    /// Signals one process, not its children.
+    fn kill(pid: u32, how: How) fails { KillError };
+}
+
+/// Whether `p` itself, not a later process with its PID, is still running.
+pub fn Proc.is_alive(p: Proc) -> bool needs { Processes } {
+    match Processes.find(p.pid) { .Some(now) => now.start == p.start, .None => false }
+}
+
+/// The last component of a path.
+pub fn basename(path: str) -> str {
+    let at: u64 = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+/// The name to show for a process: `exe` when the kernel's `comm` is a cut or decorated form of
+/// it (`Google Chrome He`), else `comm`, which is right for a busybox applet or a renamed process.
+/// On Linux, Node.js names its main thread, and so its `comm`, `MainThread` or `node-MainThread`.
+pub fn display_name(comm: str, exe: str) -> str {
+    if !exe.is_empty() && (exe.starts_with(comm) || comm.starts_with(exe) || comm.ends_with("MainThread")) { exe.clone() } else { comm.clone() }
+}
+
+/// The little-endian integers at `b[at..]`, 0 past the end. Every OS record is read through these.
+pub fn le_u32(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len() { return 0 }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn le_u64(b: [u8], at: u64) -> u64 {
+    le_u32(b, at).to_u64() | (le_u32(b, at + 4).to_u64() << 32)
+}
+
+/// The network-order port at `b[at..at + 2]`.
+pub fn be_port(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+pub layer SystemProcesses: Processes needs { std.sys.Fs, std.sys.Process, MacSys, WinSys } {
+    fn list() -> Vec<Proc> fails { std.sys.IoError } {
+        match std.os.target() {
+            .MacOs => mac_list()?,
+            .Linux => linux_list()?,
+            .Windows => win_list()?,
+            .Wasm => fail std.sys.io_of(std.os.ENOSYS, "process table"),
+        }
+    }
+    fn find(pid: u32) -> Option<Proc> {
+        match std.os.target() {
+            .MacOs => mac_find(pid),
+            .Linux => linux_find(pid, linux_uid()),
+            .Windows => win_find(pid),
+            .Wasm => .None,
+        }
+    }
+    fn usage(ps: [Proc]) -> Vec<Usage> {
+        match std.os.target() {
+            .MacOs => [mac_usage(p.pid) ?? Usage {} for p in ps],
+            .Linux => { let now = linux_uptime(); [linux_usage(p, now) ?? Usage {} for p in ps] },
+            .Windows => { let now = win_now(); [win_usage(p, now) ?? Usage {} for p in ps] },
+            .Wasm => [Usage {} for _ in ps],
+        }
+    }
+    fn command(pid: u32) -> str {
+        match std.os.target() {
+            .MacOs => mac_command(pid),
+            .Linux => linux_command(pid),
+            .Windows | .Wasm => "",
+        }
+    }
+    fn listeners() -> Vec<Listener> {
+        match std.os.target() {
+            .MacOs => mac_listeners(),
+            .Linux => linux_listeners(),
+            .Windows => win_listeners(),
+            .Wasm => [],
+        }
+    }
+    fn total_memory() -> u64 {
+        match std.os.target() {
+            .MacOs => mac_total_memory(),
+            .Linux => linux_total_memory(),
+            .Windows => win_total_memory(),
+            .Wasm => 0,
+        }
+    }
+    fn kill(pid: u32, how: How) fails { KillError } {
+        if std.os.target() is .Windows { return win_kill(pid, how)? }
+        try { std.sys.Process.kill(pid.to_u64(), match how { .Quit => 15, .Force => 9 })? } catch {
+            std.os.Errno { code } => fail (if code == std.os.ESRCH { KillError.Gone } else if code == std.os.EPERM { KillError.Denied } else { KillError.Os { code } }),
+        }
+    }
+}
