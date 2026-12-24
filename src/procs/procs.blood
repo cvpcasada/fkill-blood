@@ -76,10 +76,10 @@ pub fn basename(path: str) -> str {
 }
 
 /// The name to show for a process: `exe` when the kernel's `comm` is a cut or decorated form of
-/// it (`Google Chrome He`, `node-MainThread`), else `comm`, which is right for a busybox applet or
-/// a renamed process.
+/// it (`Google Chrome He`), else `comm`, which is right for a busybox applet or a renamed process.
+/// On Linux, Node.js names its main thread, and so its `comm`, `MainThread` or `node-MainThread`.
 pub fn display_name(comm: str, exe: str) -> str {
-    if !exe.is_empty() && (exe.starts_with(comm) || comm.starts_with(exe)) { exe.clone() } else { comm.clone() }
+    if !exe.is_empty() && (exe.starts_with(comm) || comm.starts_with(exe) || comm.ends_with("MainThread")) { exe.clone() } else { comm.clone() }
 }
 
 /// The little-endian integers at `b[at..]`, 0 past the end. Every OS record is read through these.

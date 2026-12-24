@@ -2,7 +2,8 @@ namespace fkill.procs
 
 test "names prefer the executable where the kernel cut or decorated it" {
     assert display_name("Google Chrome He", "Google Chrome Helper") == "Google Chrome Helper"
-    assert display_name("node-MainThread", "node") == "node"
+    assert display_name("MainThread", "node") == "node"
+    assert display_name("node-MainThread", "my-app") == "my-app"
     assert display_name("sleep", "busybox") == "sleep"
     assert display_name("kworker/0:1", "") == "kworker/0:1"
     assert basename("/usr/bin/node") == "node" && basename("node") == "node" && basename("/") == ""
