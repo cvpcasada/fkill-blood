@@ -15,10 +15,10 @@ Package {
         windows: Link { libs: ["user32", "iphlpapi"] }
         symbols: [
             // macOS
-            "proc_pidinfo", "proc_pidfdinfo", "proc_pidpath", "sysctl", "mach_timebase_info",
+            "proc_pidinfo", "proc_pidfdinfo", "proc_pidpath", "sysctl",
             // Windows
             "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess", "CloseHandle",
-            "GetLastError", "GetProcessTimes", "K32GetProcessMemoryInfo", "GlobalMemoryStatusEx",
+            "GetLastError", "GetProcessTimes", "GetSystemTimeAsFileTime", "K32GetProcessMemoryInfo", "GlobalMemoryStatusEx",
             "TerminateProcess", "WaitForSingleObject", "GetExtendedTcpTable", "GetExtendedUdpTable",
             "FindWindowExW", "GetWindow", "GetWindowThreadProcessId", "PostMessageW",
         ]

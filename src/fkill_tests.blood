@@ -13,7 +13,7 @@ priv layer FakeProcesses: procs.Processes {
         for p in move table() { if p.pid == pid { return .Some(p) } }
         .None
     }
-    fn usage(pid: u32) -> Option<procs.Usage> { .Some(procs.Usage { cpu_ns: 0, rss: pid.to_u64() * 10 }) }
+    fn usage(ps: [procs.Proc]) -> Vec<procs.Usage> { [procs.Usage { cpu: p.pid.to_u64(), rss: p.pid.to_u64() * 10 } for p in ps] }
     fn command(pid: u32) -> str { "cmd $pid" }
     fn listeners() -> Vec<procs.Listener> {
         [
@@ -188,5 +188,13 @@ test "a picked process is only forced after a yes, and never once its PID was re
         assert kill_picked(proc(40, 1, 7, "stubborn"))? == 0 && !alive()?.contains(40)
         assert kill_picked(proc(50, 1, 8, "root-owned"))? == 1
         assert kill_picked(proc(30, 1, 1, "Safari"))? == 0 && alive()?.contains(30)
+    }
+}
+
+test "each listed process gets its own usage and ports" {
+    provide { FakeProcesses } {
+        let rows = gather(false)?
+        assert [(r.proc.pid, r.cpu, r.memory) for r in rows] == [(p.pid, p.pid.to_u64(), p.pid.to_u64() * 10) for p in table()]
+        assert [r.proc.pid for r in rows if r.ports.contains(8080)] == [20, 30, 40]
     }
 }

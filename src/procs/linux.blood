@@ -2,7 +2,7 @@
 namespace fkill.procs
 
 /// `USER_HZ`, the unit of `/proc/<pid>/stat`'s times. Every Linux architecture Blood targets uses 100.
-priv const NS_PER_TICK: u64 = 10_000_000
+priv const TICKS_PER_SECOND: u64 = 100
 
 /// What `/proc/<pid>/stat` says, in its own units.
 pub struct Stat { comm: str, state: u8, ppid: u32, cpu_ticks: u64, start_ticks: u64 }
@@ -104,13 +104,24 @@ pub fn linux_list() -> Vec<Proc> needs { std.sys.Fs } fails { std.sys.IoError } 
     out
 }
 
-pub fn linux_usage(pid: u32) -> Option<Usage> needs { std.sys.Fs } {
+/// The ticks since boot, which is what a process's start counts from.
+pub fn linux_uptime() -> u64 needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    // `seconds.hundredths`, then the idle time.
+    if !slurp("/proc/uptime", mut buf) { return 0 }
+    let b: [u8] = buf.view_of()
+    let dot: u64 = for i in 0..b.len() { if b[i] == '.' { break i } } else { return 0 }
+    digits(b, 0) * TICKS_PER_SECOND + digits(b, dot + 1)
+}
+
+/// `now` is `linux_uptime`.
+pub fn linux_usage(p: Proc, now: u64) -> Option<Usage> needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.with_capacity(4096)
-    if !slurp("/proc/$pid/stat", mut buf) { return .None }
+    if !slurp("/proc/${p.pid}/stat", mut buf) { return .None }
     let ticks: u64 = parse_stat(buf.view_of())?.cpu_ticks
-    if !slurp("/proc/$pid/status", mut buf) { return .None }
+    if !slurp("/proc/${p.pid}/status", mut buf) { return .None }
     // A kernel thread has no `VmRSS`.
-    .Some(Usage { cpu_ns: ticks * NS_PER_TICK, rss: (field(buf.view_of(), "VmRSS", 0) ?? 0) * 1024 })
+    .Some(Usage { cpu: lifetime_cpu(ticks, std.u64.saturating_sub(now, p.start), TICKS_PER_SECOND), rss: (field(buf.view_of(), "VmRSS", 0) ?? 0) * 1024 })
 }
 
 pub fn linux_command(pid: u32) -> str needs { std.sys.Fs } {

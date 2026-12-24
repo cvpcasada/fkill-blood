@@ -17,9 +17,15 @@ pub struct Proc {
     comm: str,
 }
 
-/// What a process has used so far: total CPU time, and the memory it holds now.
+/// CPU use in tenths of a percent of one core, and the bytes of memory held. The CPU use is an
+/// average, so that nothing has to wait for a measurement: on macOS the kernel's own, over up to the
+/// last minute, and elsewhere over the process's whole life, as Linux's `ps` shows it.
 @derive(Copy)
-pub struct Usage { cpu_ns: u64, rss: u64 }
+pub struct Usage { cpu: u64 = 0, rss: u64 = 0 }
+
+/// The average CPU use of a process that has run for `age` and used `used`, both in units of which a
+/// second has `second`. The first second counts as a whole one, or merely starting would look busy.
+pub fn lifetime_cpu(used: u64, age: u64, second: u64) -> u64 { used * 1000 / std.num.max(age, second) }
 
 /// A port a process listens on (TCP) or is bound to (UDP).
 @derive(Copy, std.Eq, std.Show)
@@ -52,8 +58,8 @@ pub service Processes {
     /// Every process that hasn't exited. A zombie has.
     fn list() -> Vec<Proc> fails { std.sys.IoError };
     fn find(pid: u32) -> Option<Proc>;
-    /// `None` where the OS won't tell this user.
-    fn usage(pid: u32) -> Option<Usage>;
+    /// What each of `ps` uses, in the same order: 0 where the OS won't tell this user.
+    fn usage(ps: [Proc]) -> Vec<Usage>;
     /// The full command line, or "" where the OS won't tell this user (always on Windows).
     fn command(pid: u32) -> str;
     /// Every open port whose process this user may see.
@@ -114,12 +120,12 @@ pub layer SystemProcesses: Processes needs { std.sys.Fs, std.sys.Process, MacSys
             .Wasm => .None,
         }
     }
-    fn usage(pid: u32) -> Option<Usage> {
+    fn usage(ps: [Proc]) -> Vec<Usage> {
         match std.os.target() {
-            .MacOs => mac_usage(pid),
-            .Linux => linux_usage(pid),
-            .Windows => win_usage(pid),
-            .Wasm => .None,
+            .MacOs => [mac_usage(p.pid) ?? Usage {} for p in ps],
+            .Linux => { let now = linux_uptime(); [linux_usage(p, now) ?? Usage {} for p in ps] },
+            .Windows => { let now = win_now(); [win_usage(p, now) ?? Usage {} for p in ps] },
+            .Wasm => [Usage {} for _ in ps],
         }
     }
     fn command(pid: u32) -> str {

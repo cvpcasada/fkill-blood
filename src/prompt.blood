@@ -4,10 +4,6 @@ namespace fkill
 /// The list's height, two lines of which aren't processes. A shorter terminal shows fewer.
 priv const HEIGHT: u16 = 12
 
-/// CPU use is measured over this long. Linux and Windows count it in 10 and 16 ms steps, so a
-/// much shorter time would be mostly rounding.
-priv const SAMPLE_MS: i64 = 200
-
 pub struct Picker {
     rows: Vec<Row>,
     /// What the search keeps, as indices into `rows`.
@@ -113,31 +109,29 @@ priv fn draw_row(s: Picker, i: u64, mut v: tui.View<()>) {
     }
 }
 
-/// Every process the list may show, measured over `SAMPLE_MS`. The port scan runs inside that time.
-pub fn gather(verbose: bool) -> Vec<Row> needs { procs.Processes, std.sys.Clock } fails { std.sys.IoError } {
+/// Every process the list may show.
+pub fn gather(verbose: bool) -> Vec<Row> needs { procs.Processes } fails { std.sys.IoError } {
     let me: u32 = std.os.current_pid()
     let listed = procs.Processes.list()?
     listed.retain { p => p.own && p.pid != me && !is_helper(p.name) }
-    let before = [procs.Processes.usage(p.pid) for p in listed]
-    let began: u64 = std.sys.Clock.now()
     let ports: Map<u32, Vec<u16>> = Map.new()
     for l in procs.Processes.listeners() {
         let of = ports.remove(l.pid) ?? []
         if !of.contains(l.port) { of.push(l.port) }
         ports.insert(l.pid, move of)
     }
-    std.sys.Clock.sleep(std.time.millis(SAMPLE_MS - ((std.sys.Clock.now() - began) / 1_000_000).to_i64()))
-    let took: u64 = std.num.max(std.sys.Clock.now() - began, 1)
+    let used = procs.Processes.usage(listed)
     let total: u64 = std.num.max(procs.Processes.total_memory(), 1)
     let rows: Vec<Row> = []
     let i: u64 = 0
     for p in move listed {
-        let row = Row { ports: ports.remove(p.pid) ?? [], command: if verbose { procs.Processes.command(p.pid) } else { "" }, proc: p }
-        if procs.Processes.usage(row.proc.pid) is .Some(now) {
-            row.memory = now.rss * 1000 / total
-            if before[i] is .Some(then) { row.cpu = std.u64.saturating_sub(now.cpu_ns, then.cpu_ns) * 1000 / took }
-        }
-        rows.push(row)
+        rows.push(Row {
+            cpu: used[i].cpu,
+            memory: used[i].rss * 1000 / total,
+            ports: ports.remove(p.pid) ?? [],
+            command: if verbose { procs.Processes.command(p.pid) } else { "" },
+            proc: p,
+        })
         i += 1
     }
     rows

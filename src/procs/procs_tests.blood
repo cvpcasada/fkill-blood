@@ -34,7 +34,10 @@ test "Linux reads processes, usage and memory from /proc" {
         assert [p.pid for p in all] == [7, 9]
         assert all[0].name == "my-long-process-name" && all[0].comm == "my-long-process" && all[0].own && all[0].start == 99
         assert all[1].name == "sshd" && !all[1].own && all[1].ppid == 7
-        assert linux_usage(7) is .Some(u) && u.cpu_ns == 50_000_000 && u.rss == 65536
+        std.sys.write_text("/proc/uptime", "3.49 12.00\n")?
+        // 5 ticks of CPU in the 250 since it started.
+        assert linux_uptime() == 349
+        assert linux_usage(all[0], linux_uptime()) is .Some(u) && u.cpu == 20 && u.rss == 65536
         assert linux_command(7) == "/opt/my-long-process-name --flag"
         assert linux_total_memory() == 2_097_152
     }
@@ -84,4 +87,25 @@ test "Windows records decode, and rows stop where the table does" {
     // Says three rows, but holds two.
     let table = record(4 + 24 * 2, [(0, "\u{3}"), (4 + 8, "\u{1f}P"), (4 + 20, "\u{9}"), (28 + 8, "\0P"), (28 + 20, "\u{8}")])
     assert win_rows(table.view_of(), 24, 8, 20, false) == [Listener { port: 8016, pid: 9, udp: false }, Listener { port: 80, pid: 8, udp: false }]
+}
+
+test "macOS thread CPU use counts, unless the thread is idle" {
+    assert mac_thread_cpu(record(THREADINFO_SIZE, [(16, "\u{7f}\u{1}"), (28, "\u{1}")]).view_of()) == 383
+    assert mac_thread_cpu(record(THREADINFO_SIZE, [(16, "\u{7f}"), (28, "\u{2}")]).view_of()) == 0
+}
+
+test "average CPU use counts a first second as a whole one" {
+    assert lifetime_cpu(150, 200, 100) == 750
+    assert lifetime_cpu(1, 1, 100) == 10
+}
+
+test "this machine reports the CPU time and memory of a busy process" {
+    provide { std.sys.Host, MacSys, WinSys, SystemProcesses } {
+        let until: u64 = std.sys.Clock.now() + 300_000_000
+        while std.sys.Clock.now() < until {}
+        let me = [p.clone() for p in Processes.list()? if p.pid == std.os.current_pid()]
+        assert me.len() == 1
+        let used = Processes.usage(me)[0]
+        assert used.cpu > 0 && used.cpu < 1_000_000 && used.rss > 100_000 && used.rss < Processes.total_memory()
+    }
 }

@@ -36,6 +36,8 @@ pub shareable extern service WinSys {
     @target(os: "windows")
     priv fn times(h: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
     @target(os: "windows")
+    priv fn time(mut now: u64) = "GetSystemTimeAsFileTime";
+    @target(os: "windows")
     priv fn memory(h: u64, @ptr mut counters: [u8], size: u32) -> i32 = "K32GetProcessMemoryInfo";
     @target(os: "windows")
     priv fn memory_status(@ptr mut status: [u8]) -> i32 = "GlobalMemoryStatusEx";
@@ -113,15 +115,24 @@ pub fn win_find(pid: u32) -> Option<Proc> needs { WinSys } {
     .None
 }
 
-pub fn win_usage(pid: u32) -> Option<Usage> needs { WinSys } {
+/// The time now, as `win_times` tells it.
+pub fn win_now() -> u64 needs { WinSys } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let now: u64 = 0
+    WinSys.time(mut now)
+    now
+}
+
+/// `now` is `win_now`.
+pub fn win_usage(p: Proc, now: u64) -> Option<Usage> needs { WinSys } {
     if !(std.os.target() is .Windows) { return .None }
-    let h: u64 = WinSys.open(PROCESS_WATCH, 0, pid)
+    let h: u64 = WinSys.open(PROCESS_WATCH, 0, p.pid)
     if h == 0 { return .None }
     let counters: [u8; 72] = [0; 72]
     let ok: bool = WinSys.memory(h, mut counters, MEMORY_COUNTERS_SIZE) != 0
-    let (_, cpu) = win_times(h)
+    let (created, used) = win_times(h)
     let _ = WinSys.close(h)
-    .Some(Usage { cpu_ns: cpu * 100, rss: if ok { le_u64(counters, 16) } else { 0 } })
+    .Some(Usage { cpu: lifetime_cpu(used, std.u64.saturating_sub(now, created), 10_000_000), rss: if ok { le_u64(counters, 16) } else { 0 } })
 }
 
 pub fn win_total_memory() -> u64 needs { WinSys } {
